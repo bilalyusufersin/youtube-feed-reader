@@ -342,7 +342,7 @@ class DetailPane(QtWidgets.QFrame):
         if not video_id:
             self.clear_selection()
             return
-        row = self.db.video(video_id)
+        row = self.db.video(video_id, include_hidden=False)
         if row is None:
             self.clear_selection()
             return

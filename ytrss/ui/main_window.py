@@ -512,6 +512,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._restore_from_tray()
 
     def _dispatch_notifications(self, events: list[NotificationEvent]) -> None:
+        events = [event for event in events if self.db.video(event.video_id, include_hidden=False)]
         if not events:
             return
         self._notification_history.extend(events)
@@ -547,10 +548,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def select_and_show_video(self, video_id: str) -> bool:
         """Bildirime tıklandığında pencereyi öne getirir ve ilgili videoyu seçip gösterir."""
-        self._restore_from_tray()
-        row = self.db.video(video_id)
+        row = self.db.video(video_id, include_hidden=False)
         if row is None:
             return False
+        self._restore_from_tray()
 
         # Mevcut listede görünürse doğrudan seç
         if self.middle.select_video(video_id):
@@ -895,6 +896,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _open_global_settings(self) -> None:
         dlg = GlobalSettingsDialog(self.db, self)
+        dlg.keywordFiltersChanged.connect(self._on_keyword_filters_changed)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             self._apply_auto_refresh_timer()
             self._apply_tray_settings()
@@ -902,6 +904,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sidebar.reload()
             self.middle.reload(preserve_selection=True)
             self.status_bar.showMessage("Genel ayarlar güncellendi.", 4000)
+
+    def _on_keyword_filters_changed(self) -> None:
+        self.sidebar.reload()
+        self.middle.reload()
+        if video_id := self.detail.current_video_id():
+            self.detail.show_video(video_id)
+        self.status_bar.showMessage("Kelime filtresi güncellendi.", 4000)
 
     def _apply_auto_refresh_timer(self) -> None:
         mins = int(self.db.get_setting("auto_refresh_minutes") or 0)

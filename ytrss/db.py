@@ -15,6 +15,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -134,6 +135,38 @@ def tr_fold(s: str | None) -> str:
     return s.translate(_TR_LOWER).casefold().replace("ı", "i")
 
 
+def _fold_keyword(text: str) -> str:
+    return tr_fold(" ".join(text.split()))
+
+
+@lru_cache(maxsize=16)
+def _folded_keywords(stored_keywords: str | None) -> tuple[str, ...]:
+    if not stored_keywords:
+        return ()
+    try:
+        keywords = json.loads(stored_keywords)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(keywords, list):
+        return ()
+    return tuple(_fold_keyword(word) for word in keywords if isinstance(word, str) and word.strip())
+
+
+def _matches_hidden_keywords(title: str, description: str, stored_keywords: str | None) -> bool:
+    keywords = _folded_keywords(stored_keywords)
+    if not keywords:
+        return False
+    title = _fold_keyword(title)
+    description = _fold_keyword(description)
+    return any(word in title or word in description for word in keywords)
+
+
+KEYWORD_HIDDEN_SQL = (
+    "matches_hidden_keywords(v.title, v.description, "
+    "(SELECT value FROM settings WHERE key='hidden_video_keywords'))"
+)
+
+
 @dataclass(slots=True)
 class Visibility:
     video: int
@@ -226,6 +259,7 @@ class Database:
             con.execute("PRAGMA foreign_keys=ON")
             con.execute("PRAGMA busy_timeout=8000")
             con.create_function("tr_fold", 1, tr_fold, deterministic=True)
+            con.create_function("matches_hidden_keywords", 3, _matches_hidden_keywords, deterministic=True)
             self._local.con = con
         return con
 
@@ -272,6 +306,20 @@ class Database:
             con.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (key, json.dumps(value)))
+
+    def hidden_video_keywords(self) -> list[str]:
+        keywords = self.get_setting("hidden_video_keywords")
+        if not isinstance(keywords, list):
+            return []
+        return [word for word in keywords if isinstance(word, str) and word.strip()]
+
+    def set_hidden_video_keywords(self, keywords: Iterable[str]) -> None:
+        unique: dict[str, str] = {}
+        for keyword in keywords:
+            keyword = " ".join(keyword.split())
+            if keyword:
+                unique.setdefault(_fold_keyword(keyword), keyword)
+        self.set_setting("hidden_video_keywords", list(unique.values()))
 
     def visibility_defaults(self) -> Visibility:
         return Visibility(int(self.get_setting("show_video")), int(self.get_setting("show_short")),
@@ -663,9 +711,10 @@ class Database:
         )
 
     # --- videolar (okuma) ------------------------------------------------------
-    def video(self, video_id: str) -> sqlite3.Row | None:
+    def video(self, video_id: str, *, include_hidden: bool = True) -> sqlite3.Row | None:
+        visible = "" if include_hidden else f" AND NOT {KEYWORD_HIDDEN_SQL}"
         return self.q1("SELECT v.*, c.title AS channel_title, c.avatar_url FROM videos v"
-                       " JOIN channels c USING(channel_id) WHERE v.video_id=?", (video_id,))
+                       " JOIN channels c USING(channel_id) WHERE v.video_id=?" + visible, (video_id,))
 
     def channel_video_ids(self, channel_id: str) -> set[str]:
         return {r[0] for r in self.q("SELECT video_id FROM videos WHERE channel_id=?",
@@ -710,7 +759,7 @@ def start_of_today() -> int:
 
 @dataclass(slots=True)
 class ListQuery:
-    node: str = "all"                 # all | today | unread | starred | watch_later | unknown | group:<id> | channel:<cid>
+    node: str = "all"                 # all | today | unread | starred | watch_later | unknown | hidden | group:<id> | channel:<cid>
     read_filter: str = "all"          # all | unread | starred
     type_filter: str = "any"          # any | video | short | live | unknown
     duration_filter: str = "any"      # any | under_5 | 5_to_15 | 15_to_30 | over_30 | unknown
@@ -719,10 +768,10 @@ class ListQuery:
 
 
 def build_list_sql(q: ListQuery, vis: Visibility) -> tuple[str, dict]:
-    where: list[str] = []
+    node = q.node
+    where = [KEYWORD_HIDDEN_SQL if node == "hidden" else f"NOT {KEYWORD_HIDDEN_SQL}"]
     params: dict[str, Any] = {}
     vsql, vparams = visible_sql(vis)
-    node = q.node
     if node == "unknown":
         where.append(f"{EFFECTIVE_TYPE}='unknown'")
     elif node == "starred":
@@ -731,7 +780,7 @@ def build_list_sql(q: ListQuery, vis: Visibility) -> tuple[str, dict]:
         where.append("v.watch_later=1")
         if q.hide_watched_in_queue:
             where.append("v.is_watched=0")
-    else:
+    elif node != "hidden":
         where.append(vsql)
         params.update(vparams)
         if node == "today":
@@ -779,7 +828,7 @@ def build_list_sql(q: ListQuery, vis: Visibility) -> tuple[str, dict]:
            " v.is_watched, v.watch_later, v.watch_later_order, v.watch_later_added_at,"
            " v.availability, c.title AS channel_title, c.avatar_url"
            " FROM videos v JOIN channels c USING(channel_id)"
-           " WHERE " + " AND ".join(where or ["1"]) +
+           " WHERE " + " AND ".join(where) +
            order_sql)
     return sql, params
 
@@ -793,7 +842,7 @@ def unread_counts(db: Database, vis: Visibility) -> dict[str, int]:
     for r in db.q(
             f"SELECT v.channel_id, c.group_id, COUNT(*) AS n,"
             f" SUM(v.published_at>=:today) AS t FROM videos v JOIN channels c USING(channel_id)"
-            f" WHERE v.is_read=0 AND {vsql} GROUP BY v.channel_id", params):
+            f" WHERE v.is_read=0 AND {vsql} AND NOT {KEYWORD_HIDDEN_SQL} GROUP BY v.channel_id", params):
         counts[f"channel:{r['channel_id']}"] = r["n"]
         if r["group_id"] is not None:
             key = f"group:{r['group_id']}"
@@ -803,17 +852,13 @@ def unread_counts(db: Database, vis: Visibility) -> dict[str, int]:
     counts["all"] = total
     counts["unread"] = total
     counts["today"] = today
-    counts["starred"] = db.q1("SELECT COUNT(*) FROM videos WHERE is_starred=1")[0]
-    hide_watched = bool(db.get_setting("watch_later_hide_watched"))
-    if hide_watched:
-        counts["watch_later"] = db.q1(
-            "SELECT COUNT(*) FROM videos WHERE watch_later=1 AND is_watched=0"
-        )[0]
-    else:
-        counts["watch_later"] = db.q1(
-            "SELECT COUNT(*) FROM videos WHERE watch_later=1"
-        )[0]
-    counts["unknown"] = db.q1(
-        f"SELECT COUNT(*) FROM videos v WHERE {EFFECTIVE_TYPE}='unknown' AND v.is_read=0")[0]
+    extra_counts = db.q1(
+        "SELECT COUNT(*) FILTER (WHERE v.is_starred=1) AS starred,"
+        " COUNT(*) FILTER (WHERE v.watch_later=1 AND (?=0 OR v.is_watched=0)) AS watch_later,"
+        f" COUNT(*) FILTER (WHERE {EFFECTIVE_TYPE}='unknown' AND v.is_read=0) AS unknown"
+        f" FROM videos v WHERE NOT {KEYWORD_HIDDEN_SQL}",
+        (bool(db.get_setting("watch_later_hide_watched")),),
+    )
+    counts.update(dict(extra_counts))
     return counts
 

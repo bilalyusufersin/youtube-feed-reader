@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -650,6 +651,66 @@ def test_watch_later_queue_reorder_persistence_and_watched_independence(tmp_path
     assert db2.watch_later_ids() == ["vid_A000001", "vid_B000002"]
 
 
+def test_keyword_filter_preserves_local_video_state(tmp_path):
+    path = tmp_path / "keywords.sqlite3"
+    db = Database(path)
+    group_id = db.add_group("İncelemeler")
+    cid = "UC_x5XG1OV2P6uZZ5FSM9Ttw"
+    db.insert_channel(cid, "GTA 6 Kanalı", "@test", None, group_id)
+    samples = [
+        ("spoiler0001", "GTA VI için sistem önerisi", "", "video"),
+        ("spoiler0002", "Oyun haberleri", "x" * 450 + "\nGta\t6 haberi", "unknown"),
+        ("literal0001", "100% tamamlandı", "", "video"),
+        ("normal00001", "Ekran kartı incelemesi", "", "video"),
+    ]
+    for vid, title, description, kind in samples:
+        db.upsert_video(
+            video_id=vid, channel_id=cid, title=title, description=description,
+            published_at=int(time.time()),
+        )
+        db.set_user_type(vid, kind)
+    db.set_starred("spoiler0001", True)
+    db.set_watch_later("spoiler0001", True)
+    db.set_watched("spoiler0001", True)
+    db.set_read("spoiler0001", False)
+
+    db.set_hidden_video_keywords([" GTA  VI ", "gta vi", "", "GTA 6", "%"])
+    db.close_thread_connection()
+    db = Database(path)
+    assert db.hidden_video_keywords() == ["GTA VI", "GTA 6", "%"]
+
+    def ids(node: str, search: str = "") -> set[str]:
+        sql, params = build_list_sql(ListQuery(node=node, search=search), db.visibility_defaults())
+        return {row["video_id"] for row in db.q(sql, params)}
+
+    for node in ("all", "today", "unread", f"channel:{cid}", f"group:{group_id}"):
+        assert ids(node) == {"normal00001"}
+    for node in ("starred", "watch_later", "unknown"):
+        assert not ids(node)
+    assert not ids("all", "sistem önerisi")
+    assert ids("hidden") == {"spoiler0001", "spoiler0002", "literal0001"}
+    counts = unread_counts(db, db.visibility_defaults())
+    assert counts["all"] == counts[f"channel:{cid}"] == counts[f"group:{group_id}"] == 1
+    assert counts["starred"] == counts["watch_later"] == counts["unknown"] == 0
+
+    db.upsert_video(
+        video_id="spoiler0003", channel_id=cid, title="Yeni GTA VI videosu",
+        description="", published_at=None,
+    )
+    db.set_user_type("spoiler0003", "video")
+    assert "spoiler0003" in ids("hidden") and "spoiler0003" not in ids("all")
+
+    db.set_hidden_video_keywords(["GTA 6"])
+    assert ids("hidden") == {"spoiler0002"}
+    assert ids("starred") == ids("watch_later") == {"spoiler0001"}
+    restored = db.video("spoiler0001")
+    assert restored["is_watched"] and not restored["is_read"]
+    assert db.watch_later_ids() == ["spoiler0001"]
+    db.set_hidden_video_keywords([])
+    assert not ids("hidden")
+    assert ids("unknown") == {"spoiler0002"}
+
+
 def test_duration_formatting_filters_and_background_backfill(tmp_path):
     # 1. Biçimlendirme kuralları: bilinmiyorsa asla 00:00 gösterme!
     assert format_duration(None) == ""
@@ -916,6 +977,9 @@ def test_notifications_initial_sync_no_storm_and_live_transition_and_manual_type
     assert v_refreshed["duration"] == 950
     assert v_refreshed["auto_type"] == "video"
     assert v_refreshed["user_type"] == "short"  # kullanıcının elle seçtiği tür korundu!
+
+
+
 
 
 def test_sync_falls_back_to_tabs_when_rss_server_fails(tmp_path):

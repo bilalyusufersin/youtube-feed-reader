@@ -197,7 +197,7 @@ class SidebarPane(QtWidgets.QFrame):
 
         self.btn_settings = QtWidgets.QPushButton("⚙")
         self.btn_settings.setObjectName("FlatIconButton")
-        self.btn_settings.setToolTip("Genel ayarlar, bildirimler, yedekleme ve sistem tepsisi")
+        self.btn_settings.setToolTip("Genel ayarlar, kelime filtresi, bildirimler ve sistem tepsisi")
         self.btn_settings.clicked.connect(self.globalSettingsRequested.emit)
         h_lay.addWidget(self.btn_settings)
 

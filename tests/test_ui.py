@@ -9,7 +9,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ytrss.db import Database
 from ytrss.models import FeedEntry, FeedResult, TabEntry
-from ytrss.sync import sync_channel
+from ytrss.sync import NotificationEvent, sync_channel
+from ytrss.ui.dialogs import GlobalSettingsDialog, HiddenVideosDialog, KeywordFilterDialog
 from ytrss.ui.main_window import MainWindow
 from ytrss.ui.theme import apply_dark_theme
 from ytrss.ui.thumb_cache import render_fitted_pixmap
@@ -220,6 +221,62 @@ def test_ui_watch_later_durations_shortcuts_technical_details_and_narrow_layout(
     sizes_narrow = win.splitter.sizes()
     assert all(s >= 180 for s in sizes_narrow)
 
+    win.close()
+
+
+def test_keyword_filter_dialog_and_hidden_videos(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("YTRSS_HOME", str(tmp_path / "xdg"))
+    db = Database(tmp_path / "keyword-ui.sqlite3")
+    db.set_setting("mark_read_on_select", 0)
+    db.set_setting("tray_enabled", 0)
+    cid = "UC_x5XG1OV2P6uZZ5FSM9Ttw"
+    db.insert_channel(cid, "Hardware Plus", None, None)
+    videos = {"spoiler0001": "GTA VI için sistem", "normal00001": "Ekran kartı incelemesi"}
+    for vid, title in videos.items():
+        db.upsert_video(video_id=vid, channel_id=cid, title=title, description="", published_at=1794300000)
+        db.set_user_type(vid, "video")
+
+    win = MainWindow(db, source=FakeSource(), auto_start_sync=False)
+    monkeypatch.setattr(win.thumbs, "get_or_fetch", lambda *_: None)
+    win.show()
+    assert win.middle.select_video("spoiler0001")
+    assert win.detail.current_video_id() == "spoiler0001"
+
+    dialogs_shown = []
+
+    def save_filter(dialog):
+        dialogs_shown.append(type(dialog))
+        dialog.keywords.setPlainText("GTA 6\nGTA VI")
+        buttons = dialog.findChild(QtWidgets.QDialogButtonBox)
+        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Save).click()
+        return dialog.result()
+
+    def check_archive(dialog):
+        dialogs_shown.append(type(dialog))
+        assert dialog.videos.topLevelItemCount() == 1
+        assert dialog.videos.topLevelItem(0).text(0) == videos["spoiler0001"]
+        return dialog.result()
+
+    def change_settings(dialog):
+        dialogs_shown.append(type(dialog))
+        dialog.btn_keyword_filter.click()
+        dialog.btn_hidden_videos.click()
+        return dialog.result()
+
+    monkeypatch.setattr(KeywordFilterDialog, "exec", save_filter)
+    monkeypatch.setattr(HiddenVideosDialog, "exec", check_archive)
+    monkeypatch.setattr(GlobalSettingsDialog, "exec", change_settings)
+    win.sidebar.btn_settings.click()
+    assert dialogs_shown == [GlobalSettingsDialog, KeywordFilterDialog, HiddenVideosDialog]
+    assert win.middle.model.all_video_ids() == ["normal00001"]
+    assert win.detail.current_video_id() is None
+    assert win.middle._current_video_id is None
+    assert not win.select_and_show_video("spoiler0001")
+
+    events = [NotificationEvent(vid, cid, "Hardware Plus", title, "new_content", "video")
+              for vid, title in videos.items()]
+    win._dispatch_notifications(events)
+    assert win._notification_history == [events[1]]
     win.close()
 
 

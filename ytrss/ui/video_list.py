@@ -834,6 +834,13 @@ class MiddlePane(QtWidgets.QFrame):
         rows = self.db.q(sql, params)
         is_wl = self.query.node == "watch_later"
         self.model.set_rows(rows, watch_later_mode=is_wl)
+        if (
+            self._current_video_id
+            and not self.model.index_for_video(self._current_video_id).isValid()
+            and self.db.video(self._current_video_id, include_hidden=False) is None
+        ):
+            self._current_video_id = None
+            self.videoSelected.emit("")
         n = self.model.video_count()
         self.count_label.setText(f"{n} içerik")
 

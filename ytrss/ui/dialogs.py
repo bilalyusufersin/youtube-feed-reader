@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..db import Database
+from ..db import Database, ListQuery, build_list_sql
 from ..subscriptions import (
     BACKUP_VERSION,
     SubscriptionCandidate,
@@ -18,7 +18,7 @@ from ..subscriptions import (
     parse_subscriptions_report_text,
     restore_backup_file,
 )
-from ..youtube.urls import channel_feed_url
+from ..youtube.urls import channel_feed_url, watch_url
 from .theme import TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WARN_AMBER
 
 
@@ -279,7 +279,97 @@ class ChannelSettingsDialog(QtWidgets.QDialog):
         self.accept()
 
 
+class KeywordFilterDialog(QtWidgets.QDialog):
+    def __init__(self, db: Database, parent=None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.setWindowTitle("Kelime Filtresi")
+        self.setMinimumWidth(410)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        hint = QtWidgets.QLabel(
+            "Her satıra bir kelime veya ifade yazın. Başlığında ya da açıklamasında "
+            "eşleşme olan videolar gizlenir. Bir ifadeyi silince o ifade için filtre kalkar."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.keywords = QtWidgets.QPlainTextEdit()
+        self.keywords.setAccessibleName("Gizlenecek kelimeler ve ifadeler")
+        self.keywords.setPlaceholderText("GTA 6\nGTA VI")
+        self.keywords.setPlainText("\n".join(db.hidden_video_keywords()))
+        layout.addWidget(self.keywords)
+
+        btns = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.StandardButton.Save
+            | QtWidgets.QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.button(QtWidgets.QDialogButtonBox.StandardButton.Save).setText("Kaydet")
+        btns.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText("İptal")
+        btns.accepted.connect(self._save)
+        btns.rejected.connect(self.reject)
+        layout.addWidget(btns)
+        self.keywords.setFocus()
+
+    def _save(self) -> None:
+        self.db.set_hidden_video_keywords(self.keywords.toPlainText().splitlines())
+        self.accept()
+
+
+class HiddenVideosDialog(QtWidgets.QDialog):
+    def __init__(self, db: Database, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Gizlenen Videolar")
+        self.resize(670, 420)
+        layout = QtWidgets.QVBoxLayout(self)
+
+        sql, params = build_list_sql(ListQuery(node="hidden"), db.visibility_defaults())
+        rows = db.q(sql, params)
+        if rows:
+            self.videos = QtWidgets.QTreeWidget()
+            self.videos.setHeaderLabels(["Başlık", "Kanal", "Yayın tarihi"])
+            self.videos.setRootIsDecorated(False)
+            self.videos.setUniformRowHeights(True)
+            header = self.videos.header()
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+            header.resizeSection(1, 160)
+            header.resizeSection(2, 145)
+            for row in rows:
+                item = QtWidgets.QTreeWidgetItem([
+                    row["title"], row["channel_title"], format_timestamp_tr(row["published_at"]),
+                ])
+                item.setData(0, QtCore.Qt.ItemDataRole.UserRole, row["video_id"])
+                item.setToolTip(0, row["title"])
+                self.videos.addTopLevelItem(item)
+            layout.addWidget(self.videos)
+        else:
+            empty = QtWidgets.QLabel("Kelime filtresine uyan video yok.")
+            empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(empty, 1)
+
+        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        btns.button(QtWidgets.QDialogButtonBox.StandardButton.Close).setText("Kapat")
+        btns.rejected.connect(self.reject)
+        if rows:
+            open_btn = btns.addButton("YouTube'da Aç", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+            open_btn.setEnabled(False)
+            self.videos.itemSelectionChanged.connect(
+                lambda: open_btn.setEnabled(bool(self.videos.selectedItems()))
+            )
+            open_btn.clicked.connect(self._open_selected_video)
+        layout.addWidget(btns)
+
+    def _open_selected_video(self) -> None:
+        items = self.videos.selectedItems()
+        if items:
+            video_id = items[0].data(0, QtCore.Qt.ItemDataRole.UserRole)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(watch_url(video_id)))
+
+
 class GlobalSettingsDialog(QtWidgets.QDialog):
+    keywordFiltersChanged = QtCore.Signal()
+
     def __init__(self, db: Database, parent=None) -> None:
         super().__init__(parent)
         self.db = db
@@ -322,6 +412,16 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         v_lay.addWidget(self.chk_live)
         v_lay.addWidget(self.chk_unknown)
         layout.addWidget(vis_box)
+
+        filters = QtWidgets.QHBoxLayout()
+        self.btn_keyword_filter = QtWidgets.QPushButton("Kelime Filtresi…")
+        self.btn_keyword_filter.clicked.connect(self._edit_keyword_filter)
+        filters.addWidget(self.btn_keyword_filter)
+        self.btn_hidden_videos = QtWidgets.QPushButton("Gizlenen Videolar…")
+        self.btn_hidden_videos.clicked.connect(self._show_hidden_videos)
+        filters.addWidget(self.btn_hidden_videos)
+        filters.addStretch(1)
+        layout.addLayout(filters)
 
         # 2. Bildirimler ve Sistem Tepsisi
         notif_box = QtWidgets.QFrame()
@@ -401,6 +501,14 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         btns.accepted.connect(self._save)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _edit_keyword_filter(self) -> None:
+        dlg = KeywordFilterDialog(self.db, self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.keywordFiltersChanged.emit()
+
+    def _show_hidden_videos(self) -> None:
+        HiddenVideosDialog(self.db, self).exec()
 
     def _save(self) -> None:
         self.db.set_setting("show_video", int(self.chk_video.isChecked()))
