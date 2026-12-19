@@ -52,6 +52,7 @@ class ChannelSyncResult:
     error: str | None = None
     warning: str | None = None
     notifications: list[NotificationEvent] = field(default_factory=list)
+    via_tabs: bool = False  # RSS arızalıydı; kanal sekmelerinden okundu (kanal sorunu değil)
 
 
 @dataclass(slots=True)
@@ -66,6 +67,10 @@ class SyncSummary:
     @property
     def error_count(self) -> int:
         return sum(1 for r in self.results if not r.ok)
+
+    @property
+    def via_tabs_count(self) -> int:
+        return sum(1 for r in self.results if r.ok and r.via_tabs)
 
     @property
     def all_notifications(self) -> list[NotificationEvent]:
@@ -340,6 +345,87 @@ def _evaluate_channel_notifications(
     return events
 
 
+def _sync_from_tabs(
+    db: Database,
+    source: YouTubeSource,
+    channel_id: str,
+    now: int,
+    touched: set[str],
+    upserted_in_run: set[str],
+    *,
+    meta_budget: int,
+    cancel: threading.Event | None = None,
+) -> tuple[int, int]:
+    """RSS sunucusu yanıt vermediğinde yedek yol: /videos ve /shorts sekmeleri.
+
+    Hızlı sekme listelemesi yayın tarihi vermez. Bu yüzden veritabanında olmayan
+    videolar yalnızca tek video üstverisi (gerçek tarih) alınabilirse eklenir;
+    bütçeyi aşanlar uydurma bir tarihle eklenmez, sonraki yenilemede alınır.
+    """
+    new_n = upd_n = 0
+    existing = db.channel_video_ids(channel_id)
+    errors: list[Exception] = []
+    seen_any = False
+    budget = meta_budget
+    for tab_name, sig in (("videos", "tab_videos"), ("shorts", "tab_shorts")):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        try:
+            entries = source.list_tab(channel_id, tab_name, limit=15, cancel=cancel)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+            log.info("Yedek sekme okunamadı (%s/%s): %s", channel_id, tab_name, e)
+            continue
+        db.mark_tab_checked(channel_id, tab_name, now)
+        seen_any = seen_any or bool(entries)
+        for te in entries:
+            evidence = {"live_status": te.live_status, "duration": te.duration, "url": te.url}
+            if te.video_id in existing or te.video_id in upserted_in_run:
+                db.upsert_video(
+                    video_id=te.video_id, channel_id=channel_id,
+                    title=te.title, description=None, published_at=None,
+                    duration=te.duration, seen_in_feed=True,
+                )
+                if te.video_id not in upserted_in_run:
+                    upd_n += 1
+            else:
+                if budget <= 0:
+                    continue
+                budget -= 1
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                meta = source.video_metadata(te.video_id, cancel=cancel)
+                if not meta.ok:
+                    if meta.error_kind == "rate_limited":
+                        budget = 0
+                    continue
+                pub = meta.release_timestamp or meta.timestamp
+                if pub is None:
+                    continue
+                db.upsert_video(
+                    video_id=te.video_id, channel_id=channel_id,
+                    title=meta.title or te.title, description=meta.description,
+                    published_at=pub, thumb_url=meta.thumb_url,
+                    duration=meta.duration if meta.duration is not None else te.duration,
+                    seen_in_feed=True,
+                )
+                db.add_evidence(te.video_id, "ytdlp_meta", meta.to_json(), now)
+                db.mark_duration_checked(te.video_id, meta.duration, now)
+                db.record_meta_attempt(te.video_id, ok=True, availability=meta.availability)
+                new_n += 1
+            upserted_in_run.add(te.video_id)
+            db.add_evidence(te.video_id, sig, evidence, now)
+            touched.add(te.video_id)
+    if errors and not seen_any:
+        raise errors[0]
+    if not seen_any:
+        # Boş sekmeler RSS hatasını telafi etmez; asıl hata gösterilsin.
+        raise NetError("Kanal sekmelerinde içerik bulunamadı.", "network")
+    return new_n, upd_n
+
+
 def sync_channel(
     db: Database,
     source: YouTubeSource,
@@ -367,32 +453,52 @@ def sync_channel(
         )
     }
 
+    touched: set[str] = set()
+    upserted_in_run: set[str] = set()
+    warnings: list[str] = []
+
     # 1. Ana kanal RSS akışı
+    rss_ok = True
     try:
         main_feed = source.fetch_feed(channel_id, kind=None, cancel=cancel)
     except Cancelled:
         raise
     except Exception as e:  # noqa: BLE001
         err_msg = str(e)
-        db.set_channel_status(channel_id, ok=False, error=err_msg)
-        return ChannelSyncResult(channel_id=channel_id, ok=False, error=err_msg)
+        kind = getattr(e, "kind", None)
+        if kind in ("not_found", "rate_limited"):
+            db.set_channel_status(channel_id, ok=False, error=err_msg)
+            return ChannelSyncResult(channel_id=channel_id, ok=False, error=err_msg)
+        # RSS sunucusu arızalı (5xx, bozuk yanıt, ağ): kanal sekmelerinden oku.
+        try:
+            new_total, upd_total = _sync_from_tabs(
+                db, source, channel_id, now, touched, upserted_in_run,
+                meta_budget=max(meta_budget, 10), cancel=cancel,
+            )
+        except Cancelled:
+            raise
+        except Exception as e2:  # noqa: BLE001
+            log.info("Sekme yedeği de başarısız (%s): %s", channel_id, e2)
+            db.set_channel_status(channel_id, ok=False, error=err_msg)
+            return ChannelSyncResult(channel_id=channel_id, ok=False, error=err_msg)
+        rss_ok = False
+        # Kanala özgü bir sorun değil: kanal uyarısı yazılmaz, yenileme özetinde bildirilir.
+        log.info("RSS alınamadı (%s): %s; sekmelerden okundu.", channel_id, err_msg)
+        main_feed = None
 
-    if main_feed.title and (not ch["title"] or ch["title"] == channel_id):
-        db.update_channel_info(channel_id, title=main_feed.title)
-
-    touched: set[str] = set()
-    upserted_in_run: set[str] = set()
-    warnings: list[str] = []
-    new_total, upd_total = _ingest_entries(
-        db, channel_id, main_feed.entries, None, now, touched, upserted_in_run
-    )
+    if main_feed is not None:
+        if main_feed.title and (not ch["title"] or ch["title"] == channel_id):
+            db.update_channel_info(channel_id, title=main_feed.title)
+        new_total, upd_total = _ingest_entries(
+            db, channel_id, main_feed.entries, None, now, touched, upserted_in_run
+        )
 
     # 2. Türe ayrılmış yükleme listesi RSS akışları (UULF, UUSH, UULV)
     typed_map = [
         ("videos", "feed_uulf"),
         ("shorts", "feed_uush"),
         ("streams", "feed_uulv"),
-    ]
+    ] if rss_ok else []  # RSS çalışmıyorsa tür akışları da çalışmaz; boşuna bekleme
     uulv_ids: set[str] = set()
     typed_failed = 0
     for kind, sig in typed_map:
@@ -551,6 +657,7 @@ def sync_channel(
         meta_queried=meta_queried,
         warning=warn_str,
         notifications=notifications,
+        via_tabs=not rss_ok,
     )
 
 

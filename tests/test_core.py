@@ -918,4 +918,55 @@ def test_notifications_initial_sync_no_storm_and_live_transition_and_manual_type
     assert v_refreshed["user_type"] == "short"  # kullanıcının elle seçtiği tür korundu!
 
 
+def test_sync_falls_back_to_tabs_when_rss_server_fails(tmp_path):
+    """RSS sunucusu 5xx verdiğinde kanal sekmelerinden okunmalı; tarihsiz video eklenmemeli."""
+    db = Database(tmp_path / "fallback.sqlite3")
+    src = FakeSource()
+    cid = "UC_x5XG1OV2P6uZZ5FSM9Ttw"
+    db.insert_channel(cid, "Yedek Kanal", "@yedek", None)
+    db.upsert_video(video_id="oldVideo001", channel_id=cid, title="Eski", description="",
+                    published_at=1700000000)
+    for kind in (None, "videos", "shorts", "streams"):
+        src.feeds[(cid, kind)] = NetError("Sunucu hatası (HTTP 503).", "http", 503)
+    src.tabs[(cid, "videos")] = [
+        TabEntry(video_id="newVideo001", title="Yeni", url=None, duration=600,
+                 live_status=None, position=0),
+        TabEntry(video_id="noMetaVid01", title="Üstverisiz", url=None, duration=300,
+                 live_status=None, position=1),
+        TabEntry(video_id="oldVideo001", title="Eski (güncel başlık)", url=None, duration=900,
+                 live_status=None, position=2),
+    ]
+    src.tabs[(cid, "shorts")] = [
+        TabEntry(video_id="newShort001", title="Kısa", url="https://www.youtube.com/shorts/newShort001",
+                 duration=30, live_status=None, position=0),
+    ]
+    src.metas["newVideo001"] = VideoMetadata(video_id="newVideo001", ok=True, title="Yeni",
+                                             duration=600, timestamp=1800000000)
+    src.metas["newShort001"] = VideoMetadata(video_id="newShort001", ok=True, title="Kısa",
+                                             duration=30, timestamp=1800000100)
 
+    res = sync_channel(db, src, cid)
+    assert res.ok, res.error
+    assert res.new_count == 2
+    assert res.via_tabs
+    assert res.warning is None  # yedek okuma kanal uyarısı sayılmaz
+    assert db.channel(cid)["last_warning"] is None
+    ids = db.channel_video_ids(cid)
+    assert {"newVideo001", "newShort001", "oldVideo001"} <= ids
+    assert "noMetaVid01" not in ids  # gerçek tarihi alınamadı → uydurma tarihle eklenmez
+    assert db.video("newVideo001")["published_at"] == 1800000000
+    assert db.video("oldVideo001")["title"] == "Eski (güncel başlık)"
+    assert db.channel(cid)["last_error"] is None
+
+
+def test_sync_reports_error_when_rss_and_tabs_fail(tmp_path):
+    db = Database(tmp_path / "fail.sqlite3")
+    src = FakeSource()
+    cid = "UC_x5XG1OV2P6uZZ5FSM9Ttw"
+    db.insert_channel(cid, "Kanal", "@k", None)
+    src.feeds[(cid, None)] = NetError("Sunucu hatası (HTTP 503).", "http", 503)
+    for tab in ("videos", "shorts"):
+        src.tabs[(cid, tab)] = NetError("Sekme okunamadı", "network")
+    res = sync_channel(db, src, cid)
+    assert not res.ok
+    assert "503" in res.error

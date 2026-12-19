@@ -946,17 +946,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.middle.reload(preserve_selection=True)
         if summary.all_notifications:
             self._dispatch_notifications(summary.all_notifications)
+        fallback_note = (
+            f" YouTube RSS sunucusu yanıt vermediği için {summary.via_tabs_count} kanal "
+            "kanal sayfasından okundu."
+            if summary.via_tabs_count else ""
+        )
         if summary.cancelled:
             self.status_bar.showMessage("Yenileme kullanıcı tarafından durduruldu.", 5000)
         elif summary.error_count:
             self.status_bar.showMessage(
                 f"Yenileme tamamlandı: {summary.total_new} yeni içerik, "
-                f"{summary.error_count} kanalda hata (sol sütundaki ⚠ işaretine bakın).",
+                f"{summary.error_count} kanalda hata (sol sütundaki ⚠ işaretine bakın)."
+                + fallback_note,
                 8000,
             )
         else:
             self.status_bar.showMessage(
-                f"Yenileme tamamlandı: {summary.total_new} yeni içerik.", 5000
+                f"Yenileme tamamlandı: {summary.total_new} yeni içerik." + fallback_note,
+                8000 if fallback_note else 5000,
             )
 
     def _recheck_single_video(self, video_id: str) -> None:
