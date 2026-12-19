@@ -38,6 +38,9 @@ PROGRESS_INTERVAL_S = 10.0
 # İki konum bildirimi arasında bundan büyük sıçrama kullanıcı atlaması sayılır;
 # kullanıcı bir sponsor aralığının içine kendisi atladıysa atlama yapılmaz.
 NATURAL_STEP_S = 2.5
+# Dosya yüklendikten sonraki bu kadar konum bildirimi başlangıç konumlanması sayılır
+# (mpv saniyede onlarca bildirim gönderir; bu süre saniyenin kesridir).
+SETTLE_EVENTS = 5
 
 QUALITY_CHOICES: list[tuple[str, int]] = [
     ("480p", 480), ("720p", 720), ("1080p", 1080), ("1440p", 1440),
@@ -215,6 +218,9 @@ class MpvPlayer(QtCore.QObject):
         self._file_loaded = False
         self._announce_chapters = True
         self._max_height = 1080
+        self._pos_events = 0       # dosya yüklendikten sonraki konum bildirimi sayısı
+        self._user_seeked = False  # kullanıcı oynatma başladıktan sonra kendisi atladı mı
+        self._last_skip: tuple[float, int] | None = None  # (aralık başı, ms) — çift atlamayı önler
 
     @staticmethod
     def available() -> bool:
@@ -245,11 +251,19 @@ class MpvPlayer(QtCore.QObject):
         self._launch(video_id, start, max_height, title, chapters, segments, ui_dir)
 
     def set_segments(self, video_id: str, segments: list[dict]) -> None:
-        """SponsorBlock sonucu oynatma başladıktan sonra gelirse."""
+        """SponsorBlock sonucu oynatma başladıktan sonra gelirse.
+
+        O an bir aralığın içindeysek (ör. kalınan yer sponsorun ortasıysa) ve kullanıcı
+        oraya kendisi atlamadıysa hemen atlanır.
+        """
         if video_id != self._video_id:
             return
         self._segments = list(segments)
         self._apply_chapters()
+        if self._position is not None and not self._user_seeked:
+            seg = self._segment_at(self._position)
+            if seg is not None:
+                self._skip(seg)
 
     def set_quality(self, max_height: int) -> bool:
         """Açık videoyu yeni kaliteyle, bulunduğu saniyeden yeniden yükler."""
@@ -414,6 +428,7 @@ class MpvPlayer(QtCore.QObject):
         elif event == "file-loaded":
             # yt-dlp'nin verdiği bölümler okunur, sonra bizimkilerle birleştirilip yazılır
             self._mpv_chapters = None
+            self._pos_events = 0
             self._send(["get_property", "chapter-list"], request_id=_REQ_CHAPTERS)
         elif event == "end-file" and msg.get("reason") == "eof":
             self._eof = True
@@ -438,22 +453,48 @@ class MpvPlayer(QtCore.QObject):
         prefix = f"Bölüm {n}/{len(real)}: " if n else "Bölüm: "
         self._osd(prefix + title, 2500)
 
-    def _maybe_skip_segment(self, prev: float | None, pos: float) -> None:
-        if prev is None or not self._segments:
-            return
-        step = pos - prev
-        if not (0 <= step <= NATURAL_STEP_S):  # geri sarma veya kullanıcı atlaması
-            return
+    def _segment_at(self, pos: float) -> dict | None:
         for seg in self._segments:
-            start, end = float(seg["start"]), float(seg["end"])
-            if prev < start + 0.5 and start <= pos < end - 0.5:
-                self._send(["seek", end, "absolute"])
-                self._position = end
-                label = SPONSOR_CATEGORIES.get(seg.get("category"), "Sponsor")
-                self._osd(f"⏭ {label} atlandı ({format_clock(end - start)})", 2500)
-                if self._video_id:
-                    self.segmentSkipped.emit(self._video_id, seg)
-                return
+            if float(seg["start"]) <= pos < float(seg["end"]) - 0.5:
+                return seg
+        return None
+
+    def _skip(self, seg: dict) -> None:
+        start, end = float(seg["start"]), float(seg["end"])
+        now = self._clock.elapsed()
+        # Atlama eşzamansızdır: mpv birkaç bildirim daha eski konumu gönderebilir
+        if self._last_skip and self._last_skip[0] == start and now - self._last_skip[1] < 3000:
+            return
+        self._last_skip = (start, now)
+        self._send(["seek", end, "absolute"])
+        self._position = end
+        label = SPONSOR_CATEGORIES.get(seg.get("category"), "Sponsor")
+        self._osd(f"⏭ {label} atlandı ({format_clock(end - start)})", 2500)
+        if self._video_id:
+            self.segmentSkipped.emit(self._video_id, seg)
+
+    def _maybe_skip_segment(self, prev: float | None, pos: float) -> None:
+        """Atlama kuralı:
+        - Normal oynatmayla bir aralığa girildiyse atlanır.
+        - Oynatma (kalınan yerden devam, kalite değişimi) bir aralığın içinden başladıysa atlanır.
+        - Kullanıcı kendisi bir aralığın içine atladıysa atlanmaz.
+        """
+        self._pos_events += 1
+        step = None if prev is None else pos - prev
+        natural = step is not None and 0 <= step <= NATURAL_STEP_S
+        # Dosya yeni yüklendi (ilk birkaç bildirim, saniyenin kesri): başlangıç konumlanması
+        settling = self._pos_events <= SETTLE_EVENTS
+        if not natural and prev is not None and not settling:
+            self._user_seeked = True
+        if not self._segments:
+            return
+        seg = self._segment_at(pos)
+        if seg is None:
+            return
+        entered_naturally = natural and prev < float(seg["start"]) + 0.5
+        started_inside = settling and not self._user_seeked
+        if entered_naturally or started_inside:
+            self._skip(seg)
 
     def _maybe_emit_progress(self) -> None:
         now = self._clock.elapsed() / 1000.0

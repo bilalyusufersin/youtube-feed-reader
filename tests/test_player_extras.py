@@ -165,7 +165,8 @@ def test_player_writes_chapters_and_skips_segments(qapp):
 
     # Kullanıcı aralığın içine kendisi atlarsa atlanmaz
     p.sent.clear()
-    p.handle_message({"event": "property-change", "name": "time-pos", "data": 20.0})
+    for t in (148.2, 148.7, 149.2, 149.7):
+        p.handle_message({"event": "property-change", "name": "time-pos", "data": t})
     p.handle_message({"event": "property-change", "name": "time-pos", "data": 130.0})
     p.handle_message({"event": "property-change", "name": "time-pos", "data": 130.4})
     assert not any(c[0] == "seek" for c in p.sent)
@@ -183,6 +184,47 @@ def test_player_writes_chapters_and_skips_segments(qapp):
     assert [c["title"] for c in p.sent[-1][2]] == ["Gidiş", "Riemann"]
     p.set_segments("baskaVideo1", [SEG])  # başka videonun sonucu yok sayılır
     assert len([c for c in p.sent if c[0] == "set_property"]) == 1
+
+
+def _loaded_player(segments):
+    p = _RecordingPlayer()
+    p._reset_state("BujHGTGm23M")
+    p._segments = list(segments)
+    p.handle_message({"event": "file-loaded"})
+    return p
+
+
+def _tick(p, *times):
+    for t in times:
+        p.handle_message({"event": "property-change", "name": "time-pos", "data": t})
+
+
+def test_skip_when_playback_starts_inside_segment(qapp):
+    # Kalınan yer sponsorun ortası (ör. 112 sn, aralık 87–174): devam edince hemen atlanır
+    seg = {"start": 87.67, "end": 174.06, "category": "sponsor", "uuid": "42f34ea1acd445b1"}
+    p = _loaded_player([seg])
+    _tick(p, 112.0)
+    assert ["seek", 174.06, "absolute"] in p.sent and p.skipped == [seg]
+
+    # mpv önce 0 bildirip sonra başlangıç noktasına gelse de aynı
+    p = _loaded_player([seg])
+    _tick(p, 0.0, 112.0, 112.3)
+    assert p.skipped == [seg]
+
+
+def test_skip_when_segments_arrive_late(qapp):
+    seg = {"start": 87.67, "end": 174.06, "category": "sponsor", "uuid": "42f34ea1acd445b1"}
+    p = _loaded_player([])
+    _tick(p, 112.0, 112.4, 112.8, 113.2, 113.6, 114.0, 114.4)
+    assert p.skipped == []
+    p.set_segments("BujHGTGm23M", [seg])  # SponsorBlock sonucu geç geldi; hâlâ aralığın içindeyiz
+    assert p.skipped == [seg]
+
+    # Kullanıcı aralığın içine kendisi atladıysa, sonuç geç gelse de atlanmaz
+    p = _loaded_player([])
+    _tick(p, 10.0, 10.4, 10.8, 11.2, 11.6, 12.0, 120.0, 120.4)
+    p.set_segments("BujHGTGm23M", [seg])
+    assert p.skipped == []
 
 
 def test_player_set_quality_reloads_at_position(qapp, monkeypatch):
@@ -272,6 +314,43 @@ def test_ui_sponsorblock_flow_and_quality(qapp, tmp_path, monkeypatch):
     win.play_video("vidOther001")
     assert player.kwargs[-1]["segments"] == [] and fetched == ["BujHGTGm23M", "vidOther001"]
     win.close()
+
+
+def test_ui_real_sponsorblock_worker_survives_repeated_plays_and_close(qapp, tmp_path, monkeypatch):
+    """Gerçek arka plan iş parçacığıyla: art arda oynatma ve kapatma hata vermemeli."""
+    from PySide6 import QtCore
+
+    db = _db(tmp_path)
+    for vid in ("vidSB000001", "vidSB000002", "vidSB000003"):
+        _video(db, vid, duration=600)
+    calls: list[str] = []
+
+    def fake_fetch(http, video_id, cancel=None):
+        calls.append(video_id)
+        return [{"start": 10.0, "end": 20.0, "category": "sponsor", "uuid": video_id}]
+
+    monkeypatch.setattr(sponsorblock, "fetch_segments", fake_fetch)
+    win, player = _window(qapp, tmp_path, monkeypatch, db)
+
+    def wait_workers():
+        deadline = time.time() + 5
+        while win._sponsor_workers and time.time() < deadline:
+            qapp.processEvents(QtCore.QEventLoop.ProcessEventsFlag.AllEvents, 50)
+        for _ in range(5):  # deleteLater ve kuyruklu sinyaller işlensin
+            qapp.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+            qapp.processEvents()
+
+    for vid in ("vidSB000001", "vidSB000002", "vidSB000003"):
+        win.play_video(vid)
+        wait_workers()
+    assert calls == ["vidSB000001", "vidSB000002", "vidSB000003"]
+    assert all(sponsorblock.cached_segments(db.video(v)) for v in calls)
+    assert player.segment_updates[-1][0] == "vidSB000003"
+
+    win.play_video("vidSB000003")  # taze önbellek: yeniden sorulmaz
+    assert calls == ["vidSB000001", "vidSB000002", "vidSB000003"]
+    win.close()  # silinmiş iş parçacığına dokunmamalı
+    assert player.stopped and not win._sponsor_workers
 
 
 def test_settings_dialog_saves_player_options(qapp, tmp_path, monkeypatch):

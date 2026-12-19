@@ -269,6 +269,7 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.db = db
         self.player = player if player is not None else MpvPlayer(self)
+        self._sponsor_workers: set[SponsorBlockWorker] = set()
         player_available = self.player.available()
         self.source: YouTubeSource = source or LiveSource()
         self._owns_source = source is None
@@ -677,9 +678,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
 
-        for worker in getattr(self, "_sponsor_workers", []):
-            if worker.isRunning():
-                worker.wait(1500)
+        for worker in list(self._sponsor_workers):
+            worker.wait(1500)
         for worker in (self._sync_worker, self._duration_worker, self._meta_worker):
             if worker is not None and worker.isRunning():
                 if hasattr(worker, "cancel"):
@@ -788,9 +788,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _fetch_sponsor_segments(self, video_id: str) -> None:
         worker = SponsorBlockWorker(video_id, self)
         worker.done.connect(self._on_sponsor_segments)
+        # Bitince önce listeden çıkar, sonra sil: silinmiş Qt nesnesine bir daha dokunulmaz
+        worker.finished.connect(lambda w=worker: self._sponsor_workers.discard(w))
         worker.finished.connect(worker.deleteLater)
-        self._sponsor_workers = [w for w in getattr(self, "_sponsor_workers", []) if w.isRunning()]
-        self._sponsor_workers.append(worker)
+        self._sponsor_workers.add(worker)
         worker.start()
 
     def _on_sponsor_segments(self, video_id: str, segments) -> None:
