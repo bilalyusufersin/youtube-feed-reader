@@ -103,6 +103,7 @@ class VideoMetadata:
     timestamp: int | None = None
     availability: str | None = None
     thumb_url: str | None = None
+    chapters: list[dict] | None = None  # [{"start": saniye, "title": str}, ...]
 
     def to_json(self) -> dict:
         return {k: getattr(self, k) for k in self.__slots__}  # type: ignore[attr-defined]

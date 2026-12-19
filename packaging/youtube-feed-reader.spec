@@ -13,6 +13,7 @@ Requires:       python3dist(pyside6) >= 6.6
 Requires:       python3dist(feedparser) >= 6.0.11
 Requires:       python3dist(httpx) >= 0.27
 Requires:       python3dist(yt-dlp) >= 2026.1.1
+Recommends:     mpv
 
 %description
 A Linux desktop reader for YouTube subscriptions, with separate filters for

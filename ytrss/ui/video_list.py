@@ -8,6 +8,7 @@ from typing import Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..chapters import format_total_duration
 from ..db import Database, ListQuery, build_list_sql, start_of_today
 from ..models import ContentType, LiveState
 from .theme import (
@@ -207,13 +208,15 @@ class VideoListModel(QtCore.QAbstractListModel):
             base |= QtCore.Qt.ItemFlag.ItemIsDragEnabled | QtCore.Qt.ItemFlag.ItemIsDropEnabled
         return base
 
-    def set_rows(self, rows: list[Any], *, watch_later_mode: bool = False) -> None:
+    def set_rows(self, rows: list[Any], *, watch_later_mode: bool = False,
+                 reorderable: bool = True, queue_title: str | None = None) -> None:
         self.beginResetModel()
         self._entries.clear()
         self._video_index_map.clear()
         self._url_rows.clear()
         self._video_count = len(rows)
-        self._watch_later_mode = watch_later_mode
+        # Sürükle-bırak yalnızca Sonra İzle kuyruğu elle sıralanırken açıktır
+        self._watch_later_mode = watch_later_mode and reorderable
 
         today_start = start_of_today()
         last_group: str | None = None
@@ -222,7 +225,7 @@ class VideoListModel(QtCore.QAbstractListModel):
             self._entries.append(
                 ListEntry(
                     is_header=True,
-                    header_title="SONRA İZLE KUYRUĞU (Sürükleyerek Sıralayın)",
+                    header_title=queue_title or "SONRA İZLE KUYRUĞU (Sürükleyerek Sıralayın)",
                 )
             )
 
@@ -249,7 +252,7 @@ class VideoListModel(QtCore.QAbstractListModel):
                 ListEntry(
                     is_header=False,
                     video=d,
-                    queue_pos=idx_num if watch_later_mode else None,
+                    queue_pos=idx_num if self._watch_later_mode else None,
                 )
             )
             self._video_index_map[d["video_id"]] = row_idx
@@ -280,6 +283,8 @@ class VideoListModel(QtCore.QAbstractListModel):
         is_watched: int | None = None,
         watch_later: int | None = None,
         user_type: str | None = "KEEP",
+        watch_position: int | None | str = "KEEP",
+        duration: int | None = None,
     ) -> None:
         row_idx = self._video_index_map.get(video_id)
         if row_idx is None:
@@ -295,6 +300,13 @@ class VideoListModel(QtCore.QAbstractListModel):
             entry.video["is_watched"] = int(is_watched)
         if watch_later is not None:
             entry.video["watch_later"] = int(watch_later)
+        if watch_position != "KEEP":
+            entry.video["watch_position"] = watch_position
+        if duration and not entry.video.get("duration"):
+            entry.video["duration"] = duration
+            entry.video["dur_str"] = format_duration(duration)
+            c_txt, c_bg, c_fg = thumbnail_corner_overlay(entry.video)
+            entry.video["corner_text"], entry.video["corner_bg"], entry.video["corner_fg"] = c_txt, c_bg, c_fg
         if user_type != "KEEP":
             entry.video["user_type"] = user_type
             c_txt, c_bg, c_fg = thumbnail_corner_overlay(entry.video)
@@ -511,6 +523,19 @@ class VideoItemDelegate(QtWidgets.QStyledItemDelegate):
             painter.setPen(QtGui.QColor(v.get("corner_fg") or "#ffffff"))
             painter.drawText(d_rect, QtCore.Qt.AlignmentFlag.AlignCenter, corner_txt)
 
+        # Kalınan yer: küçük resmin altında kırmızı ilerleme çubuğu
+        pos = v.get("watch_position")
+        dur = v.get("duration")
+        if pos and dur and dur > 0 and not v.get("is_watched"):
+            ratio = min(1.0, pos / dur)
+            bar_h = 3
+            bar_y = ty + self.THUMB_H - bar_h
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(255, 255, 255, 70))
+            painter.drawRect(QtCore.QRect(tx, bar_y, self.THUMB_W, bar_h))
+            painter.setBrush(QtGui.QColor("#ef4444"))
+            painter.drawRect(QtCore.QRect(tx, bar_y, max(2, int(self.THUMB_W * ratio)), bar_h))
+
         # Metin alanı (sağ)
         content_left = tx + self.THUMB_W + 12
         content_right = rect.right() - 12
@@ -631,15 +656,19 @@ class MiddlePane(QtWidgets.QFrame):
     recheckMetaRequested = QtCore.Signal(str)            # video_id
     markAllVisibleReadRequested = QtCore.Signal()
     missingDurationsDetected = QtCore.Signal(list)       # list[str]
+    playRequested = QtCore.Signal(str, object)           # video_id, başlangıç sn (None = kalınan yer)
 
-    def __init__(self, db: Database, thumbs: ThumbnailCache, parent=None) -> None:
+    def __init__(self, db: Database, thumbs: ThumbnailCache, parent=None,
+                 *, player_available: bool = False) -> None:
         super().__init__(parent)
         self.db = db
         self.thumbs = thumbs
         self.setObjectName("MiddlePane")
 
+        self._player_available = player_available
         self.query = ListQuery(
-            hide_watched_in_queue=bool(self.db.get_setting("watch_later_hide_watched"))
+            hide_watched_in_queue=bool(self.db.get_setting("watch_later_hide_watched")),
+            queue_sort=str(self.db.get_setting("watch_later_sort") or "manual"),
         )
         self._current_video_id: str | None = None
 
@@ -682,8 +711,6 @@ class MiddlePane(QtWidgets.QFrame):
         )
         self.chk_hide_watched.setChecked(bool(self.db.get_setting("watch_later_hide_watched")))
         self.chk_hide_watched.toggled.connect(self._on_hide_watched_toggled)
-        self.chk_hide_watched.setVisible(False)
-        row1.addWidget(self.chk_hide_watched)
 
         row1.addStretch(1)
 
@@ -730,6 +757,34 @@ class MiddlePane(QtWidgets.QFrame):
         row2.addWidget(self.duration_combo)
 
         h_lay.addLayout(row2)
+
+        # Yalnızca Sonra İzle görünümünde: izlenenleri gizle, kalan süre ve sıralama
+        self.queue_bar = QtWidgets.QWidget()
+        q_lay = QtWidgets.QHBoxLayout(self.queue_bar)
+        q_lay.setContentsMargins(0, 0, 0, 0)
+        q_lay.setSpacing(8)
+        q_lay.addWidget(self.chk_hide_watched)
+        q_lay.addStretch(1)
+        self.queue_info_label = QtWidgets.QLabel()
+        self.queue_info_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        self.queue_info_label.setToolTip(
+            "İzlenmemiş videoların toplam kalan süresi; yarım bırakılanlarda izlenen kısım düşülür."
+        )
+        q_lay.addWidget(self.queue_info_label)
+        self.queue_sort_combo = QtWidgets.QComboBox()
+        self.queue_sort_combo.setToolTip(
+            "Sonra İzle sırası. Süreye göre sıralamada yarım bırakılan videoların kalan süresi esas alınır."
+        )
+        self.queue_sort_combo.addItem("Kendi sıram", "manual")
+        self.queue_sort_combo.addItem("En kısa önce", "shortest")
+        self.queue_sort_combo.addItem("En uzun önce", "longest")
+        i = self.queue_sort_combo.findData(self.query.queue_sort)
+        self.queue_sort_combo.setCurrentIndex(max(0, i))
+        self.queue_sort_combo.currentIndexChanged.connect(self._on_queue_sort_changed)
+        q_lay.addWidget(self.queue_sort_combo)
+        self.queue_bar.setVisible(False)
+        h_lay.addWidget(self.queue_bar)
+
         layout.addWidget(header)
 
         # Liste görünümü + boş durum yığını
@@ -783,8 +838,13 @@ class MiddlePane(QtWidgets.QFrame):
 
     def set_node(self, node_id: str) -> None:
         self.query.node = node_id
-        self.chk_hide_watched.setVisible(node_id == "watch_later")
+        self.queue_bar.setVisible(node_id == "watch_later")
         self.reload()
+
+    def _on_queue_sort_changed(self, _idx: int) -> None:
+        self.query.queue_sort = self.queue_sort_combo.currentData() or "manual"
+        self.db.set_setting("watch_later_sort", self.query.queue_sort)
+        self.reload(preserve_selection=True)
 
     def _on_hide_watched_toggled(self, checked: bool) -> None:
         self.query.hide_watched_in_queue = bool(checked)
@@ -833,7 +893,11 @@ class MiddlePane(QtWidgets.QFrame):
         sql, params = build_list_sql(self.query, vis)
         rows = self.db.q(sql, params)
         is_wl = self.query.node == "watch_later"
-        self.model.set_rows(rows, watch_later_mode=is_wl)
+        manual = self.query.queue_sort == "manual"
+        sort_titles = {"shortest": "SONRA İZLE KUYRUĞU (En kısa önce)",
+                       "longest": "SONRA İZLE KUYRUĞU (En uzun önce)"}
+        self.model.set_rows(rows, watch_later_mode=is_wl, reorderable=manual,
+                            queue_title=sort_titles.get(self.query.queue_sort))
         if (
             self._current_video_id
             and not self.model.index_for_video(self._current_video_id).isValid()
@@ -843,6 +907,8 @@ class MiddlePane(QtWidgets.QFrame):
             self.videoSelected.emit("")
         n = self.model.video_count()
         self.count_label.setText(f"{n} içerik")
+        if is_wl:
+            self.queue_info_label.setText(self._queue_remaining_text(rows))
 
         # Süresi henüz bilinmeyen görünür videoları arka plan tamamlayıcısına bildir
         missing_durs = [
@@ -877,6 +943,29 @@ class MiddlePane(QtWidgets.QFrame):
                 self.list_view.selectionModel().setCurrentIndex(
                     idx, QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
                 )
+
+    @staticmethod
+    def queue_remaining_seconds(rows) -> tuple[int, int]:
+        """(izlenmemişlerin kalan toplam süresi, süresi bilinmeyen izlenmemiş sayısı)."""
+        total = unknown = 0
+        for r in rows:
+            if r["is_watched"]:
+                continue
+            dur = r["duration"]
+            if not dur or dur <= 0:
+                unknown += 1
+                continue
+            total += max(0, int(dur) - int(r["watch_position"] or 0))
+        return total, unknown
+
+    def _queue_remaining_text(self, rows) -> str:
+        total, unknown = self.queue_remaining_seconds(rows)
+        if not total and not unknown:
+            return ""
+        text = f"Kalan: {format_total_duration(total)}" if total else "Kalan süre bilinmiyor"
+        if unknown and total:
+            text += f" (+{unknown} süresi bilinmeyen)"
+        return text
 
     def select_video(self, video_id: str) -> bool:
         idx = self.model.index_for_video(video_id)
@@ -960,6 +1049,12 @@ class MiddlePane(QtWidgets.QFrame):
         in_wl = bool(v.get("watch_later"))
 
         menu = QtWidgets.QMenu(self)
+        act_play = act_restart = None
+        if self._player_available:
+            resume_pos = v.get("watch_position")
+            act_play = menu.addAction("mpv ile Devam Et (P)" if resume_pos else "mpv ile Oynat (P)")
+            if resume_pos:
+                act_restart = menu.addAction("mpv ile Baştan Oynat")
         act_open = menu.addAction("YouTube'da Aç (Enter)")
         act_copy = menu.addAction("Bağlantıyı Kopyala")
         menu.addSeparator()
@@ -990,7 +1085,13 @@ class MiddlePane(QtWidgets.QFrame):
         act_recheck = menu.addAction("Bilgileri Yenile")
 
         chosen = menu.exec(self.list_view.viewport().mapToGlobal(pos))
-        if chosen == act_open:
+        if chosen is None:
+            return
+        if act_play is not None and chosen == act_play:
+            self.playRequested.emit(vid, None)
+        elif act_restart is not None and chosen == act_restart:
+            self.playRequested.emit(vid, 0)
+        elif chosen == act_open:
             QtGui.QDesktopServices.openUrl(
                 QtCore.QUrl(f"https://www.youtube.com/watch?v={vid}")
             )

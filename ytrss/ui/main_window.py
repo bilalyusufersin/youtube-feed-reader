@@ -13,6 +13,8 @@ from ..db import Database, ListQuery, build_list_sql
 from ..desktop_install import app_icon
 from ..models import ContentType
 from ..paths import config_dir
+from ..chapters import format_clock
+from ..player import MIN_RESUME_SECONDS, MpvPlayer, PlaybackResult
 from ..subscriptions import ImportSummary, SubscriptionCandidate, import_candidates_to_db
 from ..sync import (
     ChannelSyncResult,
@@ -240,9 +242,11 @@ class ImportSubscriptionsWorker(QtCore.QThread):
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, db: Database, source: YouTubeSource | None = None,
-                 auto_start_sync: bool = True) -> None:
+                 auto_start_sync: bool = True, player: MpvPlayer | None = None) -> None:
         super().__init__()
         self.db = db
+        self.player = player if player is not None else MpvPlayer(self)
+        player_available = self.player.available()
         self.source: YouTubeSource = source or LiveSource()
         self._owns_source = source is None
         self._force_quit = False
@@ -264,8 +268,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.splitter.setHandleWidth(1)
 
         self.sidebar = SidebarPane(self.db, self.splitter)
-        self.middle = MiddlePane(self.db, self.thumbs, self.splitter)
-        self.detail = DetailPane(self.db, self.thumbs, self.splitter)
+        self.middle = MiddlePane(self.db, self.thumbs, self.splitter,
+                                 player_available=player_available)
+        self.detail = DetailPane(self.db, self.thumbs, self.splitter,
+                                 player_available=player_available)
 
         self.sidebar.setMinimumWidth(195)
         self.middle.setMinimumWidth(300)
@@ -317,6 +323,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.detail.manualTypeRequested.connect(self._set_video_manual_type)
         self.detail.recheckMetaRequested.connect(self._recheck_single_video)
         self.detail.openChannelSettingsRequested.connect(self._open_channel_settings)
+
+        self.middle.playRequested.connect(self.play_video)
+        self.detail.playRequested.connect(self.play_video)
+        self.player.started.connect(self._on_playback_started)
+        self.player.progress.connect(self._on_playback_progress)
+        self.player.ended.connect(self._on_playback_ended)
+        self.player.failed.connect(self._on_playback_failed)
 
         # Klavye kısayolları (Ctrl/F tuşlu kısayollar + metin alanı duyarlı eventFilter)
         QtGui.QShortcut(QtGui.QKeySequence("F5"), self, activated=lambda: self.start_sync(None))
@@ -453,6 +466,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 row = self.db.video(vid)
                 if row is not None:
                     self._set_video_watch_later(vid, not bool(row["watch_later"]))
+                return True
+            if key == QtCore.Qt.Key.Key_P and vid:
+                if self.player.available():
+                    self.play_video(vid, None)
+                else:
+                    self.status_bar.showMessage(
+                        "mpv kurulu değil. Fedora'da: sudo dnf install mpv", 6000
+                    )
                 return True
             if key == QtCore.Qt.Key.Key_I and vid:
                 row = self.db.video(vid)
@@ -624,6 +645,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.auto_refresh_timer.stop()
         self.live_check_timer.stop()
+        # Açık mpv penceresi kapatılır; son konumu `ended` ile kaydedilir
+        self.player.stop()
 
         app = QtWidgets.QApplication.instance()
         if app is not None:
@@ -699,6 +722,56 @@ class MainWindow(QtWidgets.QMainWindow):
             "İçerik 'İzlendi' olarak işaretlendi." if is_watched else "İçerik 'İzlenmedi' olarak işaretlendi.",
             3500,
         )
+
+    # --- mpv ile oynatma -----------------------------------------------------
+    def play_video(self, video_id: str, start: int | None = None) -> None:
+        """mpv ile oynatır; `start` None ise kalınan yerden devam eder."""
+        row = self.db.video(video_id)
+        if row is None:
+            return
+        if start is None:
+            start = row["watch_position"] or None
+        self.player.play(
+            video_id, start=start,
+            max_height=int(self.db.get_setting("mpv_max_height") or 0),
+            title=row["title"] or None,
+        )
+
+    def _on_playback_started(self, video_id: str) -> None:
+        if not self.db.video(video_id)["is_read"]:
+            self.db.set_read([video_id], True)
+            self.middle.model.update_video_flags(video_id, is_read=1)
+            self.sidebar.reload()
+        self.status_bar.showMessage("mpv açılıyor… (video yüklenirken birkaç saniye sürebilir)", 6000)
+
+    def _store_position(self, video_id: str, position: int | None, duration: int | None) -> None:
+        self.db.set_watch_position(video_id, position, duration)
+        self.middle.model.update_video_flags(video_id, watch_position=position, duration=duration)
+        if self.detail.current_video_id() == video_id:
+            self.detail.show_video(video_id)
+
+    def _on_playback_progress(self, video_id: str, position: int, duration) -> None:
+        if position >= MIN_RESUME_SECONDS:
+            self._store_position(video_id, position, duration)
+
+    def _on_playback_ended(self, result: PlaybackResult) -> None:
+        if result.completed:
+            self.db.set_watch_position(result.video_id, None, result.duration)
+            self.middle.model.update_video_flags(result.video_id, watch_position=None,
+                                                 duration=result.duration)
+            self._set_video_watched(result.video_id, True)
+            self.status_bar.showMessage("Video sonuna kadar izlendi; 'İzlendi' olarak işaretlendi.", 5000)
+            return
+        self._store_position(result.video_id, result.position, result.duration)
+        if self.sidebar.current_node() == "watch_later":
+            self.middle.reload(preserve_selection=True)  # kalan süre ve süreye göre sıra güncellensin
+        if result.position:
+            self.status_bar.showMessage(
+                f"Kaldığınız yer kaydedildi: {format_clock(result.position)}", 5000
+            )
+
+    def _on_playback_failed(self, video_id: str, message: str) -> None:
+        self.status_bar.showMessage(message, 10000)
 
     def _set_video_watch_later(self, video_id: str, in_queue: bool) -> None:
         self.db.set_watch_later(video_id, in_queue)

@@ -583,7 +583,7 @@ def test_schema_migration_v1_to_v2_preserves_user_data(tmp_path):
 
     # v2 Database ile açıldığında veriler korunmalı ve yeni sütunlar hazır olmalı
     db = Database(db_path)
-    assert db.q1("SELECT value FROM meta WHERE key='schema_version'")["value"] == "2"
+    assert db.q1("SELECT value FROM meta WHERE key='schema_version'")["value"] == "3"
     assert not db.get_setting("close_to_tray")
     ch = db.channel("UC_x5XG1OV2P6uZZ5FSM9Ttw")
     assert ch["title"] == "Google Dev"

@@ -6,6 +6,7 @@ import html
 import re
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..chapters import format_clock, video_chapters
 from ..db import Database
 from ..models import CONTENT_TYPE_LABELS, ContentType, LiveState
 from ..youtube.urls import watch_url
@@ -106,8 +107,10 @@ class DetailPane(QtWidgets.QFrame):
     manualTypeRequested = QtCore.Signal(str, object)      # video_id, str | None
     recheckMetaRequested = QtCore.Signal(str)             # video_id
     openChannelSettingsRequested = QtCore.Signal(str)     # channel_id
+    playRequested = QtCore.Signal(str, object)            # video_id, başlangıç sn (None = kalınan yer)
 
-    def __init__(self, db: Database, thumbs: ThumbnailCache, parent=None) -> None:
+    def __init__(self, db: Database, thumbs: ThumbnailCache, parent=None,
+                 *, player_available: bool = False) -> None:
         super().__init__(parent)
         self.db = db
         self.thumbs = thumbs
@@ -115,6 +118,7 @@ class DetailPane(QtWidgets.QFrame):
         self._video_id: str | None = None
         self._thumb_url: str | None = None
         self._updating_ui = False
+        self._player_available = player_available
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -128,13 +132,23 @@ class DetailPane(QtWidgets.QFrame):
         h_lay.setContentsMargins(10, 6, 10, 6)
         h_lay.setSpacing(6)
 
-        self.btn_open_yt = QtWidgets.QPushButton("▶ YouTube'da Aç")
-        self.btn_open_yt.setObjectName("PrimaryButton")
+        self.btn_play = QtWidgets.QPushButton("▶ Oynat")
+        self.btn_play.setObjectName("PrimaryButton")
+        self.btn_play.setToolTip("Videoyu mpv ile oynat; kaldığınız yerden devam eder (Kısayol: P)")
+        self.btn_play.clicked.connect(lambda: self._request_play(None))
+        self.btn_play.setVisible(player_available)
+        h_lay.addWidget(self.btn_play)
+
+        self.btn_open_yt = QtWidgets.QPushButton(
+            "YouTube" if player_available else "▶ YouTube'da Aç"
+        )
+        if not player_available:
+            self.btn_open_yt.setObjectName("PrimaryButton")
         self.btn_open_yt.setToolTip("Videoyu varsayılan web tarayıcısında aç (Kısayol: Enter)")
         self.btn_open_yt.clicked.connect(self._open_in_browser)
         h_lay.addWidget(self.btn_open_yt)
 
-        self.btn_copy = QtWidgets.QPushButton("Bağlantıyı Kopyala")
+        self.btn_copy = QtWidgets.QPushButton("Kopyala")
         self.btn_copy.setToolTip("Video bağlantısını panoya kopyala")
         self.btn_copy.clicked.connect(self._copy_link)
         h_lay.addWidget(self.btn_copy)
@@ -263,6 +277,51 @@ class DetailPane(QtWidgets.QFrame):
         self.meta_info_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         meta_row.addWidget(self.meta_info_label, 1)
         c_lay.addLayout(meta_row)
+
+        # Kalınan yer: ilerleme çubuğu + "Baştan Başla"
+        self.resume_row = QtWidgets.QWidget(content)
+        r_lay = QtWidgets.QHBoxLayout(self.resume_row)
+        r_lay.setContentsMargins(0, 0, 0, 0)
+        r_lay.setSpacing(10)
+        self.resume_bar = QtWidgets.QProgressBar()
+        self.resume_bar.setTextVisible(False)
+        self.resume_bar.setFixedHeight(6)
+        self.resume_bar.setRange(0, 1000)
+        self.resume_bar.setStyleSheet(
+            "QProgressBar { background-color: #2a2e37; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background-color: #ef4444; border-radius: 3px; }"
+        )
+        r_lay.addWidget(self.resume_bar, 1)
+        self.resume_label = QtWidgets.QLabel()
+        self.resume_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        r_lay.addWidget(self.resume_label)
+        self.btn_restart = QtWidgets.QPushButton("Baştan Başla")
+        self.btn_restart.setObjectName("FlatIconButton")
+        self.btn_restart.setStyleSheet("color: #7cc4fa; padding: 2px 6px;")
+        self.btn_restart.setToolTip("Kalınan yeri yok sayıp videoyu baştan oynat")
+        self.btn_restart.clicked.connect(lambda: self._request_play(0))
+        self.btn_restart.setVisible(player_available)
+        r_lay.addWidget(self.btn_restart)
+        self.resume_row.setVisible(False)
+        c_lay.addWidget(self.resume_row)
+
+        # Bölümler (yt-dlp'den ya da açıklamadaki zaman damgalarından)
+        self.chapters_header = QtWidgets.QLabel()
+        self.chapters_header.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 13px;")
+        c_lay.addWidget(self.chapters_header)
+        self.chapters_label = QtWidgets.QLabel()
+        self.chapters_label.setWordWrap(True)
+        self.chapters_label.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.chapters_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self.chapters_label.linkActivated.connect(self._on_chapter_link)
+        self.chapters_label.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 13px; "
+            f"background-color: #191c22; border: 1px solid {BORDER_SUBTLE}; "
+            f"border-radius: 8px; padding: 10px 12px;"
+        )
+        c_lay.addWidget(self.chapters_label)
+        self.chapters_header.setVisible(False)
+        self.chapters_label.setVisible(False)
 
         # Açıklama başlığı ve metni
         desc_hdr = QtWidgets.QLabel("<b>Açıklama</b>")
@@ -441,6 +500,8 @@ class DetailPane(QtWidgets.QFrame):
             is_read = bool(d.get("is_read"))
             self.btn_read.setText("Okundu ✓" if is_read else "Okunmadı")
 
+            self._show_resume_and_chapters(d)
+
             # Elle tür düzeltme açılır listesi
             auto_t = d.get("auto_type") or "unknown"
             auto_label = CONTENT_TYPE_LABELS.get(ContentType(auto_t), auto_t)
@@ -485,6 +546,68 @@ class DetailPane(QtWidgets.QFrame):
         finally:
             self._updating_ui = False
 
+    def _show_resume_and_chapters(self, d: dict) -> None:
+        pos = d.get("watch_position")
+        dur = d.get("duration")
+        if pos:
+            self.btn_play.setText("▶ Devam Et")
+            self.btn_play.setToolTip(f"mpv ile {format_clock(pos)} noktasından devam et (Kısayol: P)")
+            ratio = min(1.0, pos / dur) if dur and dur > 0 else 0.0
+            self.resume_bar.setValue(int(ratio * 1000))
+            self.resume_bar.setVisible(bool(dur))
+            self.resume_label.setText(
+                f"Kaldığınız yer: {format_clock(pos)}"
+                + (f" / {format_clock(dur)}" if dur else "")
+            )
+            self.resume_row.setVisible(True)
+        else:
+            self.btn_play.setText("▶ Oynat")
+            self.btn_play.setToolTip("Videoyu mpv ile oynat (Kısayol: P)")
+            self.resume_row.setVisible(False)
+
+        chapters = video_chapters(d)
+        if chapters:
+            current_start = None
+            if pos:
+                current_start = max((c["start"] for c in chapters if c["start"] <= pos), default=None)
+            rows = []
+            for ch in chapters:
+                start = int(ch["start"])
+                current = start == current_start
+                title = html.escape(ch.get("title") or "")
+                weight = "font-weight:700;" if current else ""
+                rows.append(
+                    f"<tr><td style='padding:2px 12px 2px 0;'>"
+                    f"<a href='t:{start}' style='color:#7cc4fa; text-decoration:none;'>"
+                    f"{format_clock(start)}</a></td>"
+                    f"<td style='padding:2px 0;{weight}'>{'▶ ' if current else ''}{title}</td></tr>"
+                )
+            self.chapters_header.setText(f"<b>Bölümler</b> ({len(chapters)})")
+            self.chapters_label.setText("<table cellspacing='0'>" + "".join(rows) + "</table>")
+            self.chapters_label.setToolTip(
+                "Bir zamana tıklayınca video mpv'de o noktadan başlar"
+                if self._player_available
+                else "Bir zamana tıklayınca YouTube'da o noktadan açılır"
+            )
+        self.chapters_header.setVisible(bool(chapters))
+        self.chapters_label.setVisible(bool(chapters))
+
+    def _on_chapter_link(self, link: str) -> None:
+        if not self._video_id or not link.startswith("t:"):
+            return
+        try:
+            start = int(link[2:])
+        except ValueError:
+            return
+        if self._player_available:
+            self.playRequested.emit(self._video_id, start)
+        else:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl(f"{watch_url(self._video_id)}&t={start}s"))
+
+    def _request_play(self, start: int | None) -> None:
+        if self._video_id:
+            self.playRequested.emit(self._video_id, start)
+
     def _on_thumb_ready(self, url: str) -> None:
         if url and url == self._thumb_url and self._video_id:
             pix = self.thumbs.get_or_fetch(url)
@@ -499,7 +622,7 @@ class DetailPane(QtWidgets.QFrame):
         if self._video_id:
             QtWidgets.QApplication.clipboard().setText(watch_url(self._video_id))
             self.btn_copy.setText("Kopyalandı ✓")
-            QtCore.QTimer.singleShot(1400, lambda: self.btn_copy.setText("Bağlantıyı Kopyala"))
+            QtCore.QTimer.singleShot(1400, lambda: self.btn_copy.setText("Kopyala"))
 
     def _toggle_watch_later(self) -> None:
         if not self._video_id:

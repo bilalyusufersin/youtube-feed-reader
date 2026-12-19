@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "show_video": 1,
@@ -40,6 +40,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_live_transition": 1,    # Planlandı -> Canlı geçiş bildirimi
     "tray_enabled": 1,              # Sistem tepsisi simgesi
     "close_to_tray": 0,             # Pencere kapatılınca tepside çalışmaya devam et (varsayılan kapalı)
+    "watch_later_sort": "manual",   # Sonra İzle sırası: manual | shortest | longest
+    "mpv_max_height": 1080,         # mpv ile oynatmada en yüksek çözünürlük (0 = sınırsız)
 }
 
 SCHEMA = """
@@ -107,6 +109,9 @@ CREATE TABLE IF NOT EXISTS videos (
     watch_later INTEGER NOT NULL DEFAULT 0,
     watch_later_order INTEGER,
     watch_later_added_at INTEGER,
+    watch_position INTEGER,
+    watch_position_at INTEGER,
+    chapters_json TEXT,
     notified_new INTEGER NOT NULL DEFAULT 0,
     notified_live_start INTEGER NOT NULL DEFAULT 0,
     first_seen_at INTEGER NOT NULL,
@@ -216,6 +221,9 @@ class Database:
             ("watch_later", "INTEGER NOT NULL DEFAULT 0"),
             ("watch_later_order", "INTEGER"),
             ("watch_later_added_at", "INTEGER"),
+            ("watch_position", "INTEGER"),
+            ("watch_position_at", "INTEGER"),
+            ("chapters_json", "TEXT"),
             ("notified_new", "INTEGER NOT NULL DEFAULT 0"),
             ("notified_live_start", "INTEGER NOT NULL DEFAULT 0"),
         ]
@@ -563,6 +571,31 @@ class Database:
                 "UPDATE videos SET is_watched=? WHERE video_id=?",
                 [(int(watched), v) for v in ids],
             )
+            if watched:  # izlenen videonun "kaldığın yer" bilgisi artık gerekmez
+                con.executemany(
+                    "UPDATE videos SET watch_position=NULL, watch_position_at=NULL WHERE video_id=?",
+                    [(v,) for v in ids],
+                )
+
+    def set_watch_position(self, video_id: str, position: int | None,
+                           duration: int | None = None) -> None:
+        """mpv'de kalınan yeri (saniye) kaydeder; None konumu siler.
+
+        Oynatıcının bildirdiği süre, kayıtta süre yoksa onu da tamamlar.
+        """
+        now = int(time.time())
+        with self.tx() as con:
+            con.execute(
+                "UPDATE videos SET watch_position=?, watch_position_at=?,"
+                " duration=CASE WHEN (duration IS NULL OR duration<=0) AND ? IS NOT NULL"
+                " THEN ? ELSE duration END WHERE video_id=?",
+                (position, now if position is not None else None, duration, duration, video_id),
+            )
+
+    def set_chapters(self, video_id: str, chapters: list[dict] | None) -> None:
+        with self.tx() as con:
+            con.execute("UPDATE videos SET chapters_json=? WHERE video_id=?",
+                        (json.dumps(chapters, ensure_ascii=False) if chapters else None, video_id))
 
     def set_watch_later(
         self,
@@ -765,6 +798,7 @@ class ListQuery:
     duration_filter: str = "any"      # any | under_5 | 5_to_15 | 15_to_30 | over_30 | unknown
     search: str = ""
     hide_watched_in_queue: bool = False
+    queue_sort: str = "manual"        # manual | shortest | longest (yalnızca Sonra İzle)
 
 
 def build_list_sql(q: ListQuery, vis: Visibility) -> tuple[str, dict]:
@@ -815,18 +849,27 @@ def build_list_sql(q: ListQuery, vis: Visibility) -> tuple[str, dict]:
         params["s"] = f"%{tr_fold(q.search.strip())}%"
         where.append("(tr_fold(v.title) LIKE :s OR tr_fold(v.description) LIKE :s"
                      " OR tr_fold(c.title) LIKE :s)")
-    if node == "watch_later":
+    manual_queue_order = (
+        "COALESCE(v.watch_later_order, 999999999) ASC, "
+        "COALESCE(v.watch_later_added_at, 0) ASC, v.video_id"
+    )
+    if node == "watch_later" and q.queue_sort in ("shortest", "longest"):
+        # Kalan süreye göre (yarım bırakılanlarda izlenen kısım düşülür); süresi bilinmeyenler sonda
+        remaining = "(v.duration - COALESCE(v.watch_position, 0))"
+        direction = "ASC" if q.queue_sort == "shortest" else "DESC"
         order_sql = (
-            " ORDER BY COALESCE(v.watch_later_order, 999999999) ASC, "
-            "COALESCE(v.watch_later_added_at, 0) ASC, v.video_id"
+            " ORDER BY (v.duration IS NULL OR v.duration <= 0) ASC, "
+            f"{remaining} {direction}, {manual_queue_order}"
         )
+    elif node == "watch_later":
+        order_sql = " ORDER BY " + manual_queue_order
     else:
         order_sql = " ORDER BY v.published_at DESC, v.video_id"
     sql = ("SELECT v.video_id, v.channel_id, v.title, substr(v.description, 1, 400) AS description,"
            " v.published_at, v.date_estimated, v.thumb_url, v.duration, v.auto_type, v.user_type,"
            " v.live_state, v.premiere_state, v.scheduled_at, v.is_read, v.is_starred,"
            " v.is_watched, v.watch_later, v.watch_later_order, v.watch_later_added_at,"
-           " v.availability, c.title AS channel_title, c.avatar_url"
+           " v.availability, v.watch_position, c.title AS channel_title, c.avatar_url"
            " FROM videos v JOIN channels c USING(channel_id)"
            " WHERE " + " AND ".join(where) +
            order_sql)

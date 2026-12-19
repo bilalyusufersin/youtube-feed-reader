@@ -22,7 +22,9 @@ After installation, open **YouTube Akış Okuyucu** from the application menu. T
 - Separate regular videos, Shorts and live streams; choose which types to show for each channel.
 - Dark three-pane interface with channel groups, search and unread/starred views.
 - Select the subscriptions you want to import from Google Takeout CSV/JSON, OPML/XML, supported subscription JSON files, pasted channel lists or an existing browser session.
-- Watch Later queue with persistent ordering and a watched status independent of read/starred status.
+- Watch Later queue with persistent ordering and a watched status independent of read/starred status; it shows the total time left and can be sorted shortest or longest first.
+- Play videos in [mpv](https://mpv.io/) (optional, `sudo dnf install mpv`): playback resumes where you left off, a progress bar shows how far you got, and finishing a video marks it watched.
+- Clickable chapter list from YouTube's chapters or the description's timestamps; a chapter starts playback at that point.
 - Duration badges and filters: under 5 minutes, 5–15, 15–30, 30+ and unknown duration.
 - Channel/type notification preferences, live-start notifications and optional close-to-tray behavior.
 - OPML export and versioned JSON backups for subscriptions, preferences and saved content state.
@@ -91,6 +93,7 @@ Default locations follow XDG conventions:
 | --- | --- |
 | `J` / `K` | Next / previous video |
 | `Enter` | Open selected video on YouTube |
+| `P` | Play selected video in mpv (resumes where you left off) |
 | `W` | Toggle Watch Later |
 | `I` | Toggle watched status |
 | `M` | Toggle read status |
@@ -119,7 +122,7 @@ This started as a personal tool for following YouTube subscriptions. Bug reports
 
 ## Türkçe
 
-**YouTube Akış Okuyucu**, YouTube aboneliklerini normal video, Shorts ve canlı yayın olarak ayırarak takip etmek için geliştirdiğim bir masaüstü uygulamasıdır. Her kanalın içerik türü tercihleri ayrı seçilebilir. Tarayıcıdan veya abonelik dosyalarından seçerek kanal aktarma, süre filtresi, Sonra İzle, izlendi/okundu/yıldızlı durumları ve yedekleme özelliklerini içerir.
+**YouTube Akış Okuyucu**, YouTube aboneliklerini normal video, Shorts ve canlı yayın olarak ayırarak takip etmek için geliştirdiğim bir masaüstü uygulamasıdır. Her kanalın içerik türü tercihleri ayrı seçilebilir. Tarayıcıdan veya abonelik dosyalarından seçerek kanal aktarma, süre filtresi, Sonra İzle, izlendi/okundu/yıldızlı durumları ve yedekleme özelliklerini içerir. mpv kuruluysa videolar uygulamadan oynatılabilir; kalınan yer hatırlanır ve video bölümleri tıklanarak o noktadan izlenebilir.
 
 **Bu sürüm yalnızca Linux içindir; Windows ve macOS desteği yoktur.** Fedora 44 KDE/Wayland (x86_64) üzerinde doğrulanmıştır. [Releases bölümünden](https://github.com/bilalyusufersin/youtube-feed-reader/releases/latest) Fedora için `.rpm` paketini veya diğer Linux dağıtımlarında denemek için kurulum yardımcısı içeren `.tar.gz` arşivini indirebilirsiniz. [Türkçe kurulum adımları](INSTALL_LINUX.md).
 

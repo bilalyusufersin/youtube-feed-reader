@@ -190,6 +190,8 @@ def fetch_single_video_metadata(db: Database, source: YouTubeSource, video_id: s
             seen_in_feed=False,
         )
         db.mark_duration_checked(video_id, meta.duration, now)
+        if meta.chapters:
+            db.set_chapters(video_id, meta.chapters)
     elif probe_shorts_on_fail:
         sp = source.shorts_probe(video_id, cancel=cancel)
         if sp is True:
@@ -413,6 +415,8 @@ def _sync_from_tabs(
                 )
                 db.add_evidence(te.video_id, "ytdlp_meta", meta.to_json(), now)
                 db.mark_duration_checked(te.video_id, meta.duration, now)
+                if meta.chapters:
+                    db.set_chapters(te.video_id, meta.chapters)
                 db.record_meta_attempt(te.video_id, ok=True, availability=meta.availability)
                 new_n += 1
             upserted_in_run.add(te.video_id)

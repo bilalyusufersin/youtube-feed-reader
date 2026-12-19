@@ -112,6 +112,18 @@ def _int(v) -> int | None:
         return None
 
 
+def _chapters(raw) -> list[dict] | None:
+    """yt-dlp bölüm listesini [{"start": int, "title": str}] biçimine çevirir."""
+    out: list[dict] = []
+    for ch in raw or []:
+        start = _int(ch.get("start_time")) if isinstance(ch, dict) else None
+        title = (ch.get("title") or "").strip() if isinstance(ch, dict) else ""
+        if start is None or start < 0:
+            continue
+        out.append({"start": start, "title": title})
+    return out or None
+
+
 def list_tab(channel_id: str, tab: str, limit: int = 15, timeout: int = 15,
              cancel: threading.Event | None = None) -> list[TabEntry]:
     """Kanalın /videos, /shorts veya /streams sekmesinin ilk `limit` kaydı.
@@ -187,6 +199,7 @@ def video_metadata(video_id: str, timeout: int = 20,
         release_timestamp=_int(info.get("release_timestamp")),
         timestamp=_int(info.get("timestamp")),
         availability=info.get("availability"),
+        chapters=_chapters(info.get("chapters")),
         thumb_url=thumb,
     )
 

@@ -490,6 +490,18 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         self.spin_cache.setValue(int(db.get_setting("thumb_cache_mb") or 200))
         form.addRow("Küçük resim önbellek sınırı:", self.spin_cache)
 
+        self.combo_mpv_height = QtWidgets.QComboBox()
+        self.combo_mpv_height.setToolTip(
+            "mpv ile oynatırken seçilecek en yüksek görüntü çözünürlüğü. "
+            "Düşük değer daha az veri ve işlemci kullanır."
+        )
+        for label, value in (("480p", 480), ("720p", 720), ("1080p", 1080),
+                             ("1440p", 1440), ("2160p (4K)", 2160), ("Sınırsız (en iyi)", 0)):
+            self.combo_mpv_height.addItem(label, value)
+        cur_h = int(db.get_setting("mpv_max_height") or 0)
+        self.combo_mpv_height.setCurrentIndex(max(0, self.combo_mpv_height.findData(cur_h)))
+        form.addRow("mpv en yüksek çözünürlük:", self.combo_mpv_height)
+
         layout.addLayout(form)
 
         btns = QtWidgets.QDialogButtonBox(
@@ -526,6 +538,7 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         self.db.set_setting("refresh_on_start", int(self.chk_start_refresh.isChecked()))
         self.db.set_setting("mark_read_on_select", int(self.chk_auto_read.isChecked()))
         self.db.set_setting("thumb_cache_mb", int(self.spin_cache.value()))
+        self.db.set_setting("mpv_max_height", int(self.combo_mpv_height.currentData()))
         self.accept()
 
 
@@ -1012,6 +1025,7 @@ class ShortcutsHelpDialog(QtWidgets.QDialog):
             ("J / ↓", "Video listesinde sonraki içeriğe git"),
             ("K / ↑", "Video listesinde önceki içeriğe git"),
             ("Enter", "Seçili videoyu varsayılan tarayıcıda (YouTube'da) aç"),
+            ("P", "Seçili videoyu mpv ile oynat (kaldığınız yerden devam eder)"),
             ("/ veya Ctrl+F", "Arama kutusuna odaklan"),
             ("Escape", "Arama kutusundan çıkıp odağı video listesine döndür"),
             ("M", "Seçili videoyu Okundu / Okunmadı olarak işaretle"),

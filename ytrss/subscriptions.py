@@ -916,6 +916,17 @@ def restore_backup_payload(
                 )
                 summary.videos_merged += 1
 
+            # Kalınan yer ve bölümler: mevcut değer varsa korunur; izlenmiş videoda konum tutulmaz
+            if v.get("watch_position") or v.get("chapters_json"):
+                con.execute(
+                    "UPDATE videos SET "
+                    "watch_position=CASE WHEN is_watched=0 THEN COALESCE(watch_position, ?) END, "
+                    "watch_position_at=CASE WHEN is_watched=0 THEN COALESCE(watch_position_at, ?) END, "
+                    "chapters_json=COALESCE(chapters_json, ?) WHERE video_id=?",
+                    (v.get("watch_position"), v.get("watch_position_at"),
+                     v.get("chapters_json"), vid),
+                )
+
         # 5. Kanıtlar
         existing_vids = {r[0] for r in con.execute("SELECT video_id FROM videos").fetchall()}
         for ev in payload.get("evidence") or []:
