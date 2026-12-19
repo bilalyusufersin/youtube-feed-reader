@@ -8,6 +8,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..chapters import format_clock, video_chapters
 from ..db import Database
+from ..player import QUALITY_CHOICES
+from ..sponsorblock import CATEGORIES as SPONSOR_CATEGORIES
+from ..sponsorblock import cached_segments, filter_segments
 from ..models import CONTENT_TYPE_LABELS, ContentType, LiveState
 from ..youtube.urls import watch_url
 from .dialogs import format_timestamp_tr
@@ -108,6 +111,7 @@ class DetailPane(QtWidgets.QFrame):
     recheckMetaRequested = QtCore.Signal(str)             # video_id
     openChannelSettingsRequested = QtCore.Signal(str)     # channel_id
     playRequested = QtCore.Signal(str, object)            # video_id, başlangıç sn (None = kalınan yer)
+    qualityRequested = QtCore.Signal(str, int)            # video_id, en yüksek çözünürlük (0 = en iyi)
 
     def __init__(self, db: Database, thumbs: ThumbnailCache, parent=None,
                  *, player_available: bool = False) -> None:
@@ -137,7 +141,27 @@ class DetailPane(QtWidgets.QFrame):
         self.btn_play.setToolTip("Videoyu mpv ile oynat; kaldığınız yerden devam eder (Kısayol: P)")
         self.btn_play.clicked.connect(lambda: self._request_play(None))
         self.btn_play.setVisible(player_available)
-        h_lay.addWidget(self.btn_play)
+        play_group = QtWidgets.QHBoxLayout()
+        play_group.setSpacing(1)
+        play_group.addWidget(self.btn_play)
+
+        self.btn_quality = QtWidgets.QPushButton("▾")
+        self.btn_quality.setObjectName("PrimaryButton")
+        self.btn_quality.setFixedWidth(24)
+        self.btn_quality.setStyleSheet("padding: 5px 0px;")
+        self.btn_quality.setToolTip(
+            "Kalite seç: oynatılan videoyu bulunduğu yerden yeni kalitede yeniden yükler"
+        )
+        self.quality_menu = QtWidgets.QMenu(self.btn_quality)
+        self.quality_menu.aboutToShow.connect(self._refresh_quality_menu)
+        self.btn_quality.clicked.connect(
+            lambda: self.quality_menu.exec(
+                self.btn_quality.mapToGlobal(QtCore.QPoint(0, self.btn_quality.height()))
+            )
+        )
+        self.btn_quality.setVisible(player_available)
+        play_group.addWidget(self.btn_quality)
+        h_lay.addLayout(play_group)
 
         self.btn_open_yt = QtWidgets.QPushButton(
             "YouTube" if player_available else "▶ YouTube'da Aç"
@@ -304,6 +328,13 @@ class DetailPane(QtWidgets.QFrame):
         r_lay.addWidget(self.btn_restart)
         self.resume_row.setVisible(False)
         c_lay.addWidget(self.resume_row)
+
+        # SponsorBlock: önbellekteki atlanacak aralıklar
+        self.sponsor_label = QtWidgets.QLabel()
+        self.sponsor_label.setWordWrap(True)
+        self.sponsor_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        self.sponsor_label.setVisible(False)
+        c_lay.addWidget(self.sponsor_label)
 
         # Bölümler (yt-dlp'den ya da açıklamadaki zaman damgalarından)
         self.chapters_header = QtWidgets.QLabel()
@@ -591,6 +622,43 @@ class DetailPane(QtWidgets.QFrame):
             )
         self.chapters_header.setVisible(bool(chapters))
         self.chapters_label.setVisible(bool(chapters))
+
+        self._show_sponsor_info(d)
+
+    def _show_sponsor_info(self, d: dict) -> None:
+        if not self._player_available or not self.db.get_setting("sponsorblock_enabled"):
+            self.sponsor_label.setVisible(False)
+            return
+        segments = filter_segments(cached_segments(d),
+                                   self.db.get_setting("sponsorblock_categories"))
+        if not segments:
+            self.sponsor_label.setVisible(False)
+            return
+        parts = [
+            f"{SPONSOR_CATEGORIES.get(s['category'], s['category'])} "
+            f"{format_clock(s['start'])}–{format_clock(s['end'])}"
+            for s in segments
+        ]
+        total = sum(s["end"] - s["start"] for s in segments)
+        self.sponsor_label.setText(
+            f"⏭ <b>SponsorBlock:</b> mpv'de otomatik atlanacak ({format_clock(total)}) — "
+            + html.escape(", ".join(parts))
+        )
+        self.sponsor_label.setVisible(True)
+
+    def _refresh_quality_menu(self) -> None:
+        self.quality_menu.clear()
+        default_h = int(self.db.get_setting("mpv_max_height") or 0)
+        title = self.quality_menu.addAction("En yüksek çözünürlük")
+        title.setEnabled(False)
+        for label, value in QUALITY_CHOICES:
+            text = label + ("  (varsayılan)" if value == default_h else "")
+            act = self.quality_menu.addAction(text)
+            act.triggered.connect(lambda _c=False, v=value: self._request_quality(v))
+
+    def _request_quality(self, max_height: int) -> None:
+        if self._video_id:
+            self.qualityRequested.emit(self._video_id, max_height)
 
     def _on_chapter_link(self, link: str) -> None:
         if not self._video_id or not link.startswith("t:"):

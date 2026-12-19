@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "show_video": 1,
@@ -42,6 +42,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "close_to_tray": 0,             # Pencere kapatılınca tepside çalışmaya devam et (varsayılan kapalı)
     "watch_later_sort": "manual",   # Sonra İzle sırası: manual | shortest | longest
     "mpv_max_height": 1080,         # mpv ile oynatmada en yüksek çözünürlük (0 = sınırsız)
+    "mpv_ui": "uosc",               # uosc (kuruluysa modern arayüz) | default (mpv'nin kendi arayüzü)
+    "sponsorblock_enabled": 1,      # mpv'de SponsorBlock bölümlerini otomatik atla
+    "sponsorblock_categories": ["sponsor", "selfpromo", "interaction"],
 }
 
 SCHEMA = """
@@ -112,6 +115,8 @@ CREATE TABLE IF NOT EXISTS videos (
     watch_position INTEGER,
     watch_position_at INTEGER,
     chapters_json TEXT,
+    sponsor_json TEXT,
+    sponsor_checked_at INTEGER,
     notified_new INTEGER NOT NULL DEFAULT 0,
     notified_live_start INTEGER NOT NULL DEFAULT 0,
     first_seen_at INTEGER NOT NULL,
@@ -224,6 +229,8 @@ class Database:
             ("watch_position", "INTEGER"),
             ("watch_position_at", "INTEGER"),
             ("chapters_json", "TEXT"),
+            ("sponsor_json", "TEXT"),
+            ("sponsor_checked_at", "INTEGER"),
             ("notified_new", "INTEGER NOT NULL DEFAULT 0"),
             ("notified_live_start", "INTEGER NOT NULL DEFAULT 0"),
         ]
@@ -591,6 +598,12 @@ class Database:
                 " THEN ? ELSE duration END WHERE video_id=?",
                 (position, now if position is not None else None, duration, duration, video_id),
             )
+
+    def set_sponsor_segments(self, video_id: str, segments: list[dict]) -> None:
+        """SponsorBlock sonucunu (boş liste dahil) önbelleğe yazar."""
+        with self.tx() as con:
+            con.execute("UPDATE videos SET sponsor_json=?, sponsor_checked_at=? WHERE video_id=?",
+                        (json.dumps(segments, ensure_ascii=False), int(time.time()), video_id))
 
     def set_chapters(self, video_id: str, chapters: list[dict] | None) -> None:
         with self.tx() as con:

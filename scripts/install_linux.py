@@ -140,6 +140,12 @@ def main() -> int:
     else:
         print("Bağımlılıklar güncel; yükleme atlandı.", flush=True)
 
+    # mpv için uosc arayüzü (uygulamaya özel klasöre; zaten kuruluysa ağa çıkmaz).
+    # Başarısız olursa kurulum durmaz: uygulama mpv'nin kendi arayüzüyle çalışır.
+    result = subprocess.run([str(python), str(target / "main.py"), "--install-mpv-ui"],
+                            capture_output=True, text=True)
+    print((result.stdout or result.stderr).strip() or "uosc kurulumu denendi.", flush=True)
+
     launcher = Path.home() / ".local/bin/ytrss"
     if not args.no_desktop and (not is_update or not launcher.exists()):
         print("Uygulama menüsü ve masaüstü kısayolu hazırlanıyor…", flush=True)

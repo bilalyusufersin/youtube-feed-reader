@@ -60,6 +60,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="--update ile birlikte: bağımlılıkları (ör. yt-dlp) da en son sürüme yükselt",
     )
     p.add_argument(
+        "--install-mpv-ui",
+        action="store_true",
+        help="mpv için uosc oynatıcı arayüzünü uygulamaya özel klasöre kur ve çık",
+    )
+    p.add_argument(
         "--no-auto-sync",
         action="store_true",
         help="Açılışta otomatik arka plan yenilemesini devre dışı bırak",
@@ -96,6 +101,13 @@ def main(argv: list[str] | None = None) -> int:
         from .updater import run
 
         return run(argv if argv is not None else sys.argv[1:])
+
+    if args.install_mpv_ui:
+        from .mpv_ui import ensure_installed
+
+        ok, message = ensure_installed()
+        print(message)
+        return 0 if ok else 1
 
     if args.install_desktop:
         info = install_desktop_integration(create_desktop_shortcut=True)

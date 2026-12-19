@@ -95,7 +95,7 @@ def test_migration_adds_playback_columns(tmp_path):
     db = Database(path)
     cols = {r["name"] for r in db.q("PRAGMA table_info(videos)")}
     assert {"watch_position", "watch_position_at", "chapters_json"} <= cols
-    assert db.q1("SELECT value FROM meta WHERE key='schema_version'")[0] == "3"
+    assert db.q1("SELECT value FROM meta WHERE key='schema_version'")[0] == "4"
     assert db.get_setting("mpv_max_height") == 1080
     assert db.get_setting("watch_later_sort") == "manual"
 
@@ -155,7 +155,7 @@ def test_build_mpv_args():
     assert "--input-ipc-server=/run/x.sock" in args
     assert "--start=125" in args
     assert "--ytdl-format=bestvideo[height<=?720]+bestaudio/best[height<=?720]/best" in args
-    assert "--script-opts=ytdl_hook-ytdl_path=/opt/yt-dlp" in args
+    assert "--script-opts-append=ytdl_hook-ytdl_path=/opt/yt-dlp" in args
     assert "--force-media-title=Başlık" in args
     plain = build_mpv_args("dQw4w9WgXcQ", start=None, socket_path=Path("/s"), max_height=0)
     assert not any(a.startswith(("--start", "--ytdl-format")) for a in plain)
@@ -200,18 +200,35 @@ class FakePlayer(QtCore.QObject):
     progress = QtCore.Signal(str, int, object)
     ended = QtCore.Signal(object)
     failed = QtCore.Signal(str, str)
+    segmentSkipped = QtCore.Signal(str, object)
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[tuple] = []
+        self.kwargs: list[dict] = []
+        self.segment_updates: list[tuple] = []
+        self.quality_changes: list[int] = []
+        self.playing: str | None = None
         self.stopped = False
 
     def available(self) -> bool:
         return True
 
-    def play(self, video_id, *, start=None, max_height=1080, title=None):
+    def current_video_id(self):
+        return self.playing
+
+    def play(self, video_id, *, start=None, max_height=1080, title=None, **kw):
         self.calls.append((video_id, start, max_height, title))
+        self.kwargs.append(kw)
+        self.playing = video_id
         self.started.emit(video_id)
+
+    def set_segments(self, video_id, segments):
+        self.segment_updates.append((video_id, segments))
+
+    def set_quality(self, max_height):
+        self.quality_changes.append(max_height)
+        return True
 
     def stop(self, wait_ms: int = 3000):
         self.stopped = True

@@ -490,19 +490,8 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         self.spin_cache.setValue(int(db.get_setting("thumb_cache_mb") or 200))
         form.addRow("Küçük resim önbellek sınırı:", self.spin_cache)
 
-        self.combo_mpv_height = QtWidgets.QComboBox()
-        self.combo_mpv_height.setToolTip(
-            "mpv ile oynatırken seçilecek en yüksek görüntü çözünürlüğü. "
-            "Düşük değer daha az veri ve işlemci kullanır."
-        )
-        for label, value in (("480p", 480), ("720p", 720), ("1080p", 1080),
-                             ("1440p", 1440), ("2160p (4K)", 2160), ("Sınırsız (en iyi)", 0)):
-            self.combo_mpv_height.addItem(label, value)
-        cur_h = int(db.get_setting("mpv_max_height") or 0)
-        self.combo_mpv_height.setCurrentIndex(max(0, self.combo_mpv_height.findData(cur_h)))
-        form.addRow("mpv en yüksek çözünürlük:", self.combo_mpv_height)
-
         layout.addLayout(form)
+        layout.addWidget(self._build_player_box(db))
 
         btns = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Save
@@ -513,6 +502,115 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         btns.accepted.connect(self._save)
         btns.rejected.connect(self.reject)
         layout.addWidget(btns)
+
+    def _build_player_box(self, db: Database) -> QtWidgets.QFrame:
+        from .. import mpv_ui
+        from ..player import QUALITY_CHOICES
+        from ..sponsorblock import CATEGORIES
+
+        box = QtWidgets.QFrame()
+        box.setObjectName("InfoBox")
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        lay.addWidget(QtWidgets.QLabel("<b>Oynatıcı (mpv)</b>"))
+
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+        self.combo_mpv_height = QtWidgets.QComboBox()
+        self.combo_mpv_height.setToolTip(
+            "mpv ile oynatırken seçilecek en yüksek görüntü çözünürlüğü. Oynatırken ▾ "
+            "düğmesinden veya uosc'un kalite menüsünden değiştirilebilir."
+        )
+        for label, value in QUALITY_CHOICES:
+            self.combo_mpv_height.addItem(label, value)
+        cur_h = int(db.get_setting("mpv_max_height") or 0)
+        self.combo_mpv_height.setCurrentIndex(max(0, self.combo_mpv_height.findData(cur_h)))
+        form.addRow("Varsayılan en yüksek çözünürlük:", self.combo_mpv_height)
+
+        ui_row = QtWidgets.QHBoxLayout()
+        self.combo_mpv_ui = QtWidgets.QComboBox()
+        self.combo_mpv_ui.addItem("uosc (modern: bölümlü zaman çubuğu, kalite menüsü)", "uosc")
+        self.combo_mpv_ui.addItem("mpv'nin kendi arayüzü", "default")
+        self.combo_mpv_ui.setCurrentIndex(
+            max(0, self.combo_mpv_ui.findData(str(db.get_setting("mpv_ui") or "uosc")))
+        )
+        ui_row.addWidget(self.combo_mpv_ui, 1)
+        self.btn_install_uosc = QtWidgets.QPushButton("uosc'u kur")
+        self.btn_install_uosc.setToolTip(
+            f"uosc {mpv_ui.UOSC_VERSION} GitHub'dan indirilip doğrulanır ve yalnızca bu "
+            "uygulamanın açtığı mpv için kurulur (~/.config/mpv değişmez)."
+        )
+        self.btn_install_uosc.clicked.connect(self._install_uosc)
+        ui_row.addWidget(self.btn_install_uosc)
+        form.addRow("Oynatıcı arayüzü:", ui_row)
+        lay.addLayout(form)
+
+        self.lbl_uosc_status = QtWidgets.QLabel()
+        self.lbl_uosc_status.setWordWrap(True)
+        self.lbl_uosc_status.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+        lay.addWidget(self.lbl_uosc_status)
+        self._update_uosc_status()
+
+        self.chk_sponsorblock = QtWidgets.QCheckBox(
+            "SponsorBlock: işaretli bölümleri mpv'de otomatik atla"
+        )
+        self.chk_sponsorblock.setChecked(bool(db.get_setting("sponsorblock_enabled")))
+        lay.addWidget(self.chk_sponsorblock)
+        cats_widget = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(cats_widget)
+        grid.setContentsMargins(22, 0, 0, 0)
+        grid.setHorizontalSpacing(16)
+        selected = set(db.get_setting("sponsorblock_categories") or [])
+        self.sponsor_checks: dict[str, QtWidgets.QCheckBox] = {}
+        for i, (key, label) in enumerate(CATEGORIES.items()):
+            chk = QtWidgets.QCheckBox(label)
+            chk.setChecked(key in selected)
+            self.sponsor_checks[key] = chk
+            grid.addWidget(chk, i // 2, i % 2)
+        lay.addWidget(cats_widget)
+        self.chk_sponsorblock.toggled.connect(cats_widget.setEnabled)
+        cats_widget.setEnabled(self.chk_sponsorblock.isChecked())
+        note = QtWidgets.QLabel(
+            "Bölümler topluluk veritabanından (sponsor.ajay.app) oynatma başlarken alınır. "
+            "Gizlilik için video kimliği gönderilmez; yalnızca kimliğin özetinin ilk 4 "
+            "karakteri gider ve eşleştirme bu bilgisayarda yapılır."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11.5px;")
+        lay.addWidget(note)
+        return box
+
+    def _update_uosc_status(self) -> None:
+        from .. import mpv_ui
+
+        path = mpv_ui.installed_dir()
+        if path is not None:
+            self.lbl_uosc_status.setText(f"uosc {mpv_ui.UOSC_VERSION} kurulu: {path}")
+            self.btn_install_uosc.setVisible(False)
+        else:
+            self.lbl_uosc_status.setText(
+                "uosc kurulu değil; mpv kendi arayüzüyle açılır. Kurmak için düğmeye basın "
+                "(yaklaşık 8 MB indirilir)."
+            )
+            self.btn_install_uosc.setVisible(True)
+
+    def _install_uosc(self) -> None:
+        worker = _UoscInstallWorker(self)
+        self.btn_install_uosc.setEnabled(False)
+        self.btn_install_uosc.setText("Kuruluyor…")
+
+        def done(ok: bool, message: str) -> None:
+            self.btn_install_uosc.setEnabled(True)
+            self.btn_install_uosc.setText("uosc'u kur")
+            self._update_uosc_status()
+            if not ok:
+                QtWidgets.QMessageBox.warning(self, "uosc kurulamadı", message)
+
+        worker.done.connect(done)
+        worker.finished.connect(worker.deleteLater)
+        self._uosc_worker = worker
+        worker.start()
 
     def _edit_keyword_filter(self) -> None:
         dlg = KeywordFilterDialog(self.db, self)
@@ -539,7 +637,23 @@ class GlobalSettingsDialog(QtWidgets.QDialog):
         self.db.set_setting("mark_read_on_select", int(self.chk_auto_read.isChecked()))
         self.db.set_setting("thumb_cache_mb", int(self.spin_cache.value()))
         self.db.set_setting("mpv_max_height", int(self.combo_mpv_height.currentData()))
+        self.db.set_setting("mpv_ui", self.combo_mpv_ui.currentData())
+        self.db.set_setting("sponsorblock_enabled", int(self.chk_sponsorblock.isChecked()))
+        self.db.set_setting(
+            "sponsorblock_categories",
+            [key for key, chk in self.sponsor_checks.items() if chk.isChecked()],
+        )
         self.accept()
+
+
+class _UoscInstallWorker(QtCore.QThread):
+    done = QtCore.Signal(bool, str)
+
+    def run(self) -> None:
+        from ..mpv_ui import ensure_installed
+
+        ok, message = ensure_installed()
+        self.done.emit(ok, message)
 
 
 class _BrowserScanWorker(QtCore.QThread):

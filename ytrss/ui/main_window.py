@@ -13,7 +13,8 @@ from ..db import Database, ListQuery, build_list_sql
 from ..desktop_install import app_icon
 from ..models import ContentType
 from ..paths import config_dir
-from ..chapters import format_clock
+from .. import mpv_ui, sponsorblock
+from ..chapters import format_clock, video_chapters
 from ..player import MIN_RESUME_SECONDS, MpvPlayer, PlaybackResult
 from ..subscriptions import ImportSummary, SubscriptionCandidate, import_candidates_to_db
 from ..sync import (
@@ -197,6 +198,28 @@ class DurationBackfillWorker(QtCore.QThread):
             self.db.close_thread_connection()
 
 
+class SponsorBlockWorker(QtCore.QThread):
+    """Bir videonun SponsorBlock bölümlerini arka planda getirir (gizlilik: özet öneki)."""
+    done = QtCore.Signal(str, object)  # video_id, list[dict] | None (hata)
+
+    def __init__(self, video_id: str, parent=None) -> None:
+        super().__init__(parent)
+        self.video_id = video_id
+
+    def run(self) -> None:
+        from ..youtube.http import Http
+
+        http = Http(timeout=8.0, retries=1)
+        try:
+            segments = sponsorblock.fetch_segments(http, self.video_id)
+        except Exception as e:  # noqa: BLE001
+            log.info("SponsorBlock alınamadı (%s): %s", self.video_id, e)
+            segments = None
+        finally:
+            http.close()
+        self.done.emit(self.video_id, segments)
+
+
 class ImportSubscriptionsWorker(QtCore.QThread):
     progress = QtCore.Signal(int, int, str)  # current, total, title
     finishedImport = QtCore.Signal(object)   # ImportSummary
@@ -330,6 +353,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.player.progress.connect(self._on_playback_progress)
         self.player.ended.connect(self._on_playback_ended)
         self.player.failed.connect(self._on_playback_failed)
+        self.player.segmentSkipped.connect(self._on_segment_skipped)
+        self.detail.qualityRequested.connect(self.change_quality)
 
         # Klavye kısayolları (Ctrl/F tuşlu kısayollar + metin alanı duyarlı eventFilter)
         QtGui.QShortcut(QtGui.QKeySequence("F5"), self, activated=lambda: self.start_sync(None))
@@ -652,6 +677,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if app is not None:
             app.removeEventFilter(self)
 
+        for worker in getattr(self, "_sponsor_workers", []):
+            if worker.isRunning():
+                worker.wait(1500)
         for worker in (self._sync_worker, self._duration_worker, self._meta_worker):
             if worker is not None and worker.isRunning():
                 if hasattr(worker, "cancel"):
@@ -724,17 +752,67 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     # --- mpv ile oynatma -----------------------------------------------------
-    def play_video(self, video_id: str, start: int | None = None) -> None:
+    def _player_ui_dir(self):
+        if str(self.db.get_setting("mpv_ui") or "uosc") != "uosc":
+            return None
+        return mpv_ui.installed_dir()
+
+    def _sponsor_categories(self) -> list[str] | None:
+        """Atlanacak kategoriler; SponsorBlock kapalıysa None."""
+        if not self.db.get_setting("sponsorblock_enabled"):
+            return None
+        return list(self.db.get_setting("sponsorblock_categories") or [])
+
+    def play_video(self, video_id: str, start: int | None = None,
+                   max_height: int | None = None) -> None:
         """mpv ile oynatır; `start` None ise kalınan yerden devam eder."""
         row = self.db.video(video_id)
         if row is None:
             return
         if start is None:
             start = row["watch_position"] or None
+        if max_height is None:
+            max_height = int(self.db.get_setting("mpv_max_height") or 0)
+        cats = self._sponsor_categories()
+        segments = []
+        if cats is not None:
+            segments = sponsorblock.filter_segments(sponsorblock.cached_segments(row), cats)
         self.player.play(
-            video_id, start=start,
-            max_height=int(self.db.get_setting("mpv_max_height") or 0),
-            title=row["title"] or None,
+            video_id, start=start, max_height=max_height, title=row["title"] or None,
+            chapters=video_chapters(dict(row)), segments=segments,
+            ui_dir=self._player_ui_dir(),
+        )
+        if cats is not None and not sponsorblock.cache_is_fresh(row):
+            self._fetch_sponsor_segments(video_id)
+
+    def _fetch_sponsor_segments(self, video_id: str) -> None:
+        worker = SponsorBlockWorker(video_id, self)
+        worker.done.connect(self._on_sponsor_segments)
+        worker.finished.connect(worker.deleteLater)
+        self._sponsor_workers = [w for w in getattr(self, "_sponsor_workers", []) if w.isRunning()]
+        self._sponsor_workers.append(worker)
+        worker.start()
+
+    def _on_sponsor_segments(self, video_id: str, segments) -> None:
+        if segments is None:
+            return  # ağ hatası: önbellek (varsa) kullanılmaya devam eder
+        self.db.set_sponsor_segments(video_id, segments)
+        cats = self._sponsor_categories()
+        if cats is not None:
+            self.player.set_segments(video_id, sponsorblock.filter_segments(segments, cats))
+        if self.detail.current_video_id() == video_id:
+            self.detail.show_video(video_id)
+
+    def change_quality(self, video_id: str, max_height: int) -> None:
+        if self.player.current_video_id() == video_id:
+            self.player.set_quality(max_height)
+        else:
+            self.play_video(video_id, None, max_height=max_height)
+
+    def _on_segment_skipped(self, _video_id: str, seg) -> None:
+        label = sponsorblock.CATEGORIES.get(seg.get("category"), "Sponsor")
+        self.status_bar.showMessage(
+            f"SponsorBlock: {label} bölümü atlandı ({format_clock(seg['end'] - seg['start'])}).", 4000
         )
 
     def _on_playback_started(self, video_id: str) -> None:

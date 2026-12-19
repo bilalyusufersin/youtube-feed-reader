@@ -23,8 +23,10 @@ After installation, open **YouTube Akış Okuyucu** from the application menu. T
 - Dark three-pane interface with channel groups, search and unread/starred views.
 - Select the subscriptions you want to import from Google Takeout CSV/JSON, OPML/XML, supported subscription JSON files, pasted channel lists or an existing browser session.
 - Watch Later queue with persistent ordering and a watched status independent of read/starred status; it shows the total time left and can be sorted shortest or longest first.
-- Play videos in [mpv](https://mpv.io/) (optional, `sudo dnf install mpv`): playback resumes where you left off, a progress bar shows how far you got, and finishing a video marks it watched.
-- Clickable chapter list from YouTube's chapters or the description's timestamps; a chapter starts playback at that point.
+- Play videos in [mpv](https://mpv.io/) (optional, `sudo dnf install mpv`): playback resumes where you left off, a progress bar shows how far you got, and finishing a video marks it watched. The ▾ button switches quality mid-playback from the same position.
+- Modern player controls with [uosc](https://github.com/tomasklaen/uosc) (LGPL-2.1): a chapter-segmented timeline, chapter and quality menus. The installer downloads a pinned, checksum-verified release into the app's own data folder; your `~/.config/mpv` is left alone. Without it, mpv's own interface is used.
+- [SponsorBlock](https://sponsor.ajay.app/) skipping in mpv for the categories you choose (sponsor, self-promotion, reminders, intros…). Only the first 4 characters of the video ID's SHA-256 hash are sent; matching happens locally. It can be turned off in settings.
+- Clickable chapter list from YouTube's chapters or the description's timestamps; a chapter starts playback at that point. Chapters and SponsorBlock ranges are also shown on mpv's timeline.
 - Duration badges and filters: under 5 minutes, 5–15, 15–30, 30+ and unknown duration.
 - Channel/type notification preferences, live-start notifications and optional close-to-tray behavior.
 - OPML export and versioned JSON backups for subscriptions, preferences and saved content state.
@@ -97,9 +99,12 @@ Default locations follow XDG conventions:
 | `W` | Toggle Watch Later |
 | `I` | Toggle watched status |
 | `M` | Toggle read status |
+| `S` | Toggle star |
 | `/` or `Ctrl+F` | Search |
+| `Escape` | Leave the search box and return to the list |
 | `F5` or `Ctrl+R` | Refresh |
-| `F1` | Shortcut help |
+| `Ctrl+N` | Add a channel |
+| `?` or `F1` | Shortcut help |
 
 ## Tests
 
@@ -122,7 +127,7 @@ This started as a personal tool for following YouTube subscriptions. Bug reports
 
 ## Türkçe
 
-**YouTube Akış Okuyucu**, YouTube aboneliklerini normal video, Shorts ve canlı yayın olarak ayırarak takip etmek için geliştirdiğim bir masaüstü uygulamasıdır. Her kanalın içerik türü tercihleri ayrı seçilebilir. Tarayıcıdan veya abonelik dosyalarından seçerek kanal aktarma, süre filtresi, Sonra İzle, izlendi/okundu/yıldızlı durumları ve yedekleme özelliklerini içerir. mpv kuruluysa videolar uygulamadan oynatılabilir; kalınan yer hatırlanır ve video bölümleri tıklanarak o noktadan izlenebilir.
+**YouTube Akış Okuyucu**, YouTube aboneliklerini normal video, Shorts ve canlı yayın olarak ayırarak takip etmek için geliştirdiğim bir masaüstü uygulamasıdır. Her kanalın içerik türü tercihleri ayrı seçilebilir. Tarayıcıdan veya abonelik dosyalarından seçerek kanal aktarma, süre filtresi, Sonra İzle, izlendi/okundu/yıldızlı durumları ve yedekleme özelliklerini içerir. mpv kuruluysa videolar uygulamadan oynatılabilir; kalınan yer hatırlanır, video bölümleri tıklanarak o noktadan izlenebilir, oynatırken kalite değiştirilebilir ve SponsorBlock ile sponsor bölümleri otomatik atlanır. Oynatıcıda uosc arayüzü bölümlere ayrılmış bir zaman çubuğu gösterir.
 
 **Bu sürüm yalnızca Linux içindir; Windows ve macOS desteği yoktur.** Fedora 44 KDE/Wayland (x86_64) üzerinde doğrulanmıştır. [Releases bölümünden](https://github.com/bilalyusufersin/youtube-feed-reader/releases/latest) Fedora için `.rpm` paketini veya diğer Linux dağıtımlarında denemek için kurulum yardımcısı içeren `.tar.gz` arşivini indirebilirsiniz. [Türkçe kurulum adımları](INSTALL_LINUX.md).
 

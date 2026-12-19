@@ -46,6 +46,8 @@ ytrss --update                 # kodu kaynak klasöründen kurulu kopyaya aktar�
 ytrss --update --upgrade-deps  # ayrıca yt-dlp gibi bağımlılıkları en son sürüme yükseltir
 ```
 
+Kurulum ve güncelleme, mpv için uosc oynatıcı arayüzünü de (yaklaşık 8 MB, sabit sürüm, özeti doğrulanır) uygulamaya özel klasöre kurar; internet yoksa bu adım atlanır ve sonra Ayarlar'dan ya da `ytrss --install-mpv-ui` ile kurulabilir. Videoları uygulamadan oynatmak için mpv gerekir: `sudo dnf install mpv`.
+
 Güncellemede uygulama kodu birebir yansıtılır, yani kaldırılmış dosyalar kurulu kopyada kalmaz. Sistem Python'unun ana sürümü değiştiyse (ör. 3.14 → 3.15) Python ortamı yeniden kurulur. Bağımlılıklar yalnızca eksikse veya gereksinimler değiştiyse indirilir. Uygulama açıksa, değişikliklerin geçerli olması için kapatıp yeniden açın. Kullanıcı verilerinize (`~/.local/share/ytrss`) dokunulmaz.
 
 ## Sağlama toplamları
