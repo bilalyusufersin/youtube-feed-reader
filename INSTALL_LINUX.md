@@ -37,6 +37,17 @@ Kurulum yardımcısı uygulamayı varsayılan olarak `~/.local/share/youtube-fee
 ./install.sh --prefix /path/to/application --no-desktop
 ```
 
+### Güncelleme
+
+Yeni bir sürümü çıkardığınız klasörde `./install.sh` komutunu tekrar çalıştırmanız yeterli. Kurulu kopya zaten kaynak klasörünü hatırladığı için şu komut da kullanılabilir:
+
+```bash
+ytrss --update                 # kodu kaynak klasöründen kurulu kopyaya aktarır
+ytrss --update --upgrade-deps  # ayrıca yt-dlp gibi bağımlılıkları en son sürüme yükseltir
+```
+
+Güncellemede uygulama kodu birebir yansıtılır, yani kaldırılmış dosyalar kurulu kopyada kalmaz. Sistem Python'unun ana sürümü değiştiyse (ör. 3.14 → 3.15) Python ortamı yeniden kurulur. Bağımlılıklar yalnızca eksikse veya gereksinimler değiştiyse indirilir. Uygulama açıksa, değişikliklerin geçerli olması için kapatıp yeniden açın. Kullanıcı verilerinize (`~/.local/share/ytrss`) dokunulmaz.
+
 ## Sağlama toplamları
 
 Paketlerin yanındaki `SHA256SUMS` dosyasını da indirirseniz aynı klasörde bütünlüğü kontrol edebilirsiniz:
@@ -51,4 +62,5 @@ This release is **Linux-only**, tested on **Fedora 44 KDE/Wayland (x86_64)**. Th
 
 - **Fedora:** download the `.rpm`, run `sudo dnf install ./youtube-feed-reader-0.1.0-1.fc44.noarch.rpm`, and open **YouTube Akış Okuyucu** from the application menu. DNF resolves the runtime dependencies.
 - **Other Linux distributions (not separately verified):** extract the `linux-source.tar.gz` bundle and run `./install.sh` without sudo. Python 3.10+, venv/pip, a graphical desktop and an internet connection are required. This bundle includes source and an installation helper; it is not a self-contained binary.
+- **Updating a source install:** rerun `./install.sh` from the new bundle, or run `ytrss --update` (add `--upgrade-deps` to also upgrade yt-dlp and other dependencies). The code is mirrored, the Python environment is rebuilt only if the system Python's minor version changed, and your data is left untouched.
 - The interface is currently in Turkish. User data stays in the XDG application directories described in the README.

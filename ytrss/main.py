@@ -50,6 +50,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Uygulamayı KDE/Linux uygulama menüsüne ve masaüstüne kur ve çık",
     )
     p.add_argument(
+        "--update",
+        action="store_true",
+        help="Kurulu uygulamayı kaynak klasöründen güncelle ve çık",
+    )
+    p.add_argument(
+        "--upgrade-deps",
+        action="store_true",
+        help="--update ile birlikte: bağımlılıkları (ör. yt-dlp) da en son sürüme yükselt",
+    )
+    p.add_argument(
         "--no-auto-sync",
         action="store_true",
         help="Açılışta otomatik arka plan yenilemesini devre dışı bırak",
@@ -81,6 +91,11 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
+    if args.update:
+        from .updater import run
+
+        return run(argv if argv is not None else sys.argv[1:])
 
     if args.install_desktop:
         info = install_desktop_integration(create_desktop_shortcut=True)
