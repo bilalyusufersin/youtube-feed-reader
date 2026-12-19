@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -82,7 +83,19 @@ class ThumbnailCache(QtCore.QObject):
         self._writes_since_prune = 0
 
     def shutdown(self) -> None:
+        """Bekleyen indirmeleri iptal eder; HTTP istemcisini süren indirmeler bitince kapatır.
+
+        İstemciyi indirme sürerken kapatmak, o iş parçacığının kapanmış soketin dosya
+        tanımlayıcısını kullanmaya devam etmesine yol açar; işletim sistemi bu numarayı
+        yeniden (ör. SQLite veritabanına) verebileceği için veri bozulabilir.
+        Pencere kapanırken beklememek için kapatma arka planda yapılır.
+        """
         self._executor.shutdown(wait=False, cancel_futures=True)
+        threading.Thread(target=self._close_when_idle, name="ytrss-thumb-close",
+                         daemon=True).start()
+
+    def _close_when_idle(self) -> None:
+        self._executor.shutdown(wait=True)
         try:
             self._http.close()
         except Exception:  # noqa: BLE001
